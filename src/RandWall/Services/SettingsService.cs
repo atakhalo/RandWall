@@ -52,6 +52,8 @@ public sealed class SettingsService
             var settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions) ?? new AppSettings();
             settings.Folders ??= new List<string>();
             settings.LastGroupPaths ??= new List<string>();
+            settings.LastGroupBlocks ??= new List<List<string>>();
+            settings.ScreenOverrides ??= new List<ScreenOverride>();
 
             // 兼容旧配置（只保存了 intervalMinutes）
             if (settings.IntervalSeconds <= 0)
@@ -63,6 +65,8 @@ public sealed class SettingsService
 
             settings.IntervalMinutes = null;
             settings.IntervalSeconds = Math.Clamp(settings.IntervalSeconds, MinIntervalSeconds, MaxIntervalSeconds);
+            settings.BlockCount = BlockLayout.ClampCount(settings.BlockMode, settings.BlockCount);
+            MigrateLayoutVersion(settings);
             return settings;
         }
         catch (Exception ex)
@@ -96,6 +100,27 @@ public sealed class SettingsService
         {
             AppLog.Error("保存配置失败", ex);
         }
+    }
+
+    /// <summary>
+    /// 导航布局从「播放 / 壁纸库 / 设置」变为「播放 / 屏幕 / 壁纸库 / 设置」，
+    /// 旧配置里 1 与 2 需要整体后移一位，否则升级后会落在错误的页面。
+    /// </summary>
+    private static void MigrateLayoutVersion(AppSettings settings)
+    {
+        if (settings.UiLayoutVersion >= 1)
+        {
+            settings.SelectedSection = Math.Clamp(settings.SelectedSection, 0, 3);
+            return;
+        }
+
+        if (settings.SelectedSection >= 1)
+        {
+            settings.SelectedSection += 1;
+        }
+
+        settings.SelectedSection = Math.Clamp(settings.SelectedSection, 0, 3);
+        settings.UiLayoutVersion = 1;
     }
 
     private void TryBackupBrokenFile()

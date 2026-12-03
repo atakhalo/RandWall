@@ -30,3 +30,26 @@ public enum WallpaperScale
     Center = 4,
     Span = 5,
 }
+
+/// <summary>屏幕分块方式。</summary>
+public enum BlockKind
+{
+    /// <summary>不分块：整块屏幕显示一张壁纸。</summary>
+    None,
+
+    /// <summary>切分：竖屏切成横向条带，横屏切成纵向条带。</summary>
+    Split,
+
+    /// <summary>网格：保持屏幕方向，按 2×2 / 3×3 / 4×4 排布。</summary>
+    Grid,
+}
+
+/// <summary>块的朝向，用于「比例匹配」挑选图片。</summary>
+public enum BlockOrientation
+{
+    /// <summary>横向：宽大于高。</summary>
+    Landscape,
+
+    /// <summary>纵向：高大于宽。</summary>
+    Portrait,
+}

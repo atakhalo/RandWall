@@ -20,6 +20,8 @@ public sealed class PlaybackEngine : IDisposable
     private readonly DesktopWallpaperService _wallpaper;
     private readonly WallpaperLibrary _library;
     private readonly AppSettings _settings;
+    private readonly CompositeWallpaperService _composer;
+    private readonly ImageAspectService _aspects;
     private readonly DispatcherTimer _timer;
     private readonly SemaphoreSlim _switchGate = new(1, 1);
     private readonly List<WallpaperGroup> _history = new();
@@ -37,18 +39,28 @@ public sealed class PlaybackEngine : IDisposable
     private string? _lastError;
     private string? _hint;
     private string? _lastPickedPath;
+    private string? _aspectHint;
     private IReadOnlyList<MonitorInfo> _monitors = Array.Empty<MonitorInfo>();
+    private IReadOnlyList<EffectiveScreenProfile> _profiles = Array.Empty<EffectiveScreenProfile>();
+    private bool _needComposite;
     private string[] _displayedPaths = Array.Empty<string>();
 
     private WallpaperGroup? _nextPreview;
     private bool _nextPreviewValid;
     private (int Cursor, int BagPos, string[] Bag) _nextPreviewAfterState;
 
-    public PlaybackEngine(DesktopWallpaperService wallpaper, WallpaperLibrary library, AppSettings settings)
+    public PlaybackEngine(
+        DesktopWallpaperService wallpaper,
+        WallpaperLibrary library,
+        AppSettings settings,
+        CompositeWallpaperService composer,
+        ImageAspectService aspects)
     {
         _wallpaper = wallpaper;
         _library = library;
         _settings = settings;
+        _composer = composer;
+        _aspects = aspects;
         _timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _timer.Tick += OnTimerTick;
     }
@@ -66,7 +78,13 @@ public sealed class PlaybackEngine : IDisposable
 
     public IReadOnlyList<MonitorInfo> Monitors => _monitors;
 
-    /// <summary>每块显示器当前（或正在应用）的壁纸路径。</summary>
+    /// <summary>每块屏幕解析后的生效配置。</summary>
+    public IReadOnlyList<EffectiveScreenProfile> ScreenProfiles => _profiles;
+
+    /// <summary>当前是否走离屏合成（分块或单屏自定义缩放）。</summary>
+    public bool UsesComposite => _needComposite;
+
+    /// <summary>每块显示器当前（或正在应用）的壁纸路径；合成模式下是成品图。</summary>
     public IReadOnlyList<string> DisplayedPaths => _displayedPaths;
 
     public WallpaperGroup? CurrentGroup => _history.Count > 0 ? _history[^1] : null;
@@ -87,6 +105,9 @@ public sealed class PlaybackEngine : IDisposable
 
     /// <summary>引导性提示（例如还没有添加文件夹），不是错误。</summary>
     public string? Hint => _hint;
+
+    /// <summary>比例匹配相关的提示（例如池中没有对应方向的图片）。</summary>
+    public string? AspectHint => _aspectHint;
 
     public TimeSpan Interval => TimeSpan.FromSeconds(
         Math.Clamp(_settings.IntervalSeconds, SettingsService.MinIntervalSeconds, SettingsService.MaxIntervalSeconds));
@@ -198,7 +219,7 @@ public sealed class PlaybackEngine : IDisposable
     {
         await RefreshLibraryAsync(force: true).ConfigureAwait(true);
         _cursor = Math.Clamp(_settings.Cursor, 0, Math.Max(0, _library.Files.Count - 1));
-        await Task.Run(RefreshMonitors).ConfigureAwait(true);
+        await RefreshMonitorsAsync().ConfigureAwait(true);
 
         if (_settings.StartPaused)
         {
@@ -211,6 +232,12 @@ public sealed class PlaybackEngine : IDisposable
         }
         else if (restoreLastGroup && TryRestoreLastGroup())
         {
+            // 合成模式下成品图需要重新生成，启动时得真正应用一次
+            if (_needComposite && CurrentGroup is not null)
+            {
+                await ApplyGroupAsync(CurrentGroup).ConfigureAwait(true);
+            }
+
             ScheduleNext();
         }
         else
@@ -348,7 +375,7 @@ public sealed class PlaybackEngine : IDisposable
         }
     }
 
-    /// <summary>用当前组重新应用到新布局（多屏模式/缩放方式改变时调用）。</summary>
+    /// <summary>用当前组重新应用到新布局（多屏模式 / 缩放 / 分块改变时调用）。</summary>
     public async Task ReapplyCurrentAsync()
     {
         if (_disposed)
@@ -464,17 +491,55 @@ public sealed class PlaybackEngine : IDisposable
         Changed?.Invoke(this, EventArgs.Empty);
     }
 
+    /// <summary>屏幕设置（多屏模式 / 缩放 / 比例匹配 / 分块 / 单屏覆盖）改变后重新解析并应用。</summary>
+    public void OnScreenSettingsChanged()
+    {
+        ResolveProfiles();
+        InvalidateNextPreview();
+        _aspectHint = null;
+        Changed?.Invoke(this, EventArgs.Empty);
+        _ = ReapplyCurrentAsync();
+    }
+
+    /// <summary>比例匹配索引建好后调用：让「下一组」预览按新索引重算。</summary>
+    public void OnAspectIndexReady()
+    {
+        InvalidateNextPreview();
+        _aspectHint = null;
+        Changed?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>同步刷新显示器列表（内部会枚举 COM，供已在线程内的调用方使用）。</summary>
     public void RefreshMonitors()
+    {
+        _monitors = EnumerateMonitors();
+        ResolveProfiles();
+    }
+
+    /// <summary>在后台枚举显示器，然后回到调用线程解析屏幕配置。</summary>
+    public async Task RefreshMonitorsAsync()
+    {
+        _monitors = await Task.Run(EnumerateMonitors).ConfigureAwait(true);
+        ResolveProfiles();
+    }
+
+    private IReadOnlyList<MonitorInfo> EnumerateMonitors()
     {
         try
         {
-            _monitors = _wallpaper.GetMonitors();
+            return _wallpaper.GetMonitors();
         }
         catch (Exception ex)
         {
             AppLog.Error("刷新显示器列表失败", ex);
-            _monitors = Array.Empty<MonitorInfo>();
+            return Array.Empty<MonitorInfo>();
         }
+    }
+
+    private void ResolveProfiles()
+    {
+        _profiles = ScreenLayoutResolver.Resolve(_monitors, _settings);
+        _needComposite = ScreenLayoutResolver.NeedComposite(_profiles, _settings);
     }
 
     private async Task CommitGroupAsync(WallpaperGroup group)
@@ -490,18 +555,24 @@ public sealed class PlaybackEngine : IDisposable
         await ApplyGroupAsync(group).ConfigureAwait(true);
     }
 
-    /// <summary>整组一次性应用到所有显示器。</summary>
     private async Task ApplyGroupAsync(WallpaperGroup group)
     {
         // 显示器枚举走 COM，放到后台线程，避免阻塞 UI
-        await Task.Run(RefreshMonitors).ConfigureAwait(true);
+        await RefreshMonitorsAsync().ConfigureAwait(true);
+
+        if (_needComposite && _profiles.Count > 0)
+        {
+            await ApplyCompositeAsync(group).ConfigureAwait(true);
+            return;
+        }
+
         var target = BuildTargetPaths(group, _monitors.Count);
         _displayedPaths = target;
         Changed?.Invoke(this, EventArgs.Empty);
 
         var (ok, error) = await Task.Run(() =>
         {
-            var success = _wallpaper.Apply(group.Paths, _settings.MonitorMode, _settings.Scale, out var err);
+            var success = _wallpaper.Apply(target, _settings.MonitorMode, _settings.Scale, out var err);
             return (success, err);
         }).ConfigureAwait(true);
 
@@ -519,15 +590,82 @@ public sealed class PlaybackEngine : IDisposable
         Changed?.Invoke(this, EventArgs.Empty);
     }
 
+    /// <summary>逐屏合成成品图后用「填充」铺满：每屏的缩放 / 分块 / 比例匹配因此可以独立生效。</summary>
+    private async Task ApplyCompositeAsync(WallpaperGroup group)
+    {
+        var profiles = _profiles;
+        var targets = new string[profiles.Count];
+        var fallbackUsed = false;
+
+        for (var i = 0; i < profiles.Count; i++)
+        {
+            var sources = BlockSourcesAt(group, i);
+            var composed = sources.Count == 0
+                ? null
+                : await _composer.RenderAsync(profiles[i], sources).ConfigureAwait(true);
+
+            if (string.IsNullOrEmpty(composed))
+            {
+                fallbackUsed = true;
+                targets[i] = sources.Count > 0 ? sources[0] : string.Empty;
+            }
+            else
+            {
+                targets[i] = composed!;
+            }
+        }
+
+        _displayedPaths = targets;
+        Changed?.Invoke(this, EventArgs.Empty);
+
+        var (ok, error) = await Task.Run(() =>
+        {
+            var success = _wallpaper.Apply(targets, MultiMonitorMode.PerMonitor, WallpaperScale.Fill, out var err);
+            return (success, err);
+        }).ConfigureAwait(true);
+
+        if (!ok)
+        {
+            _lastError = error ?? "设置壁纸失败";
+            AppLog.Warn(_lastError);
+        }
+        else
+        {
+            _lastError = fallbackUsed ? "部分屏幕合成失败，已回退为单张壁纸" : null;
+            var lastBlock = group.ScreenBlocks.Count > 0 ? group.ScreenBlocks[^1] : Array.Empty<string>();
+            _lastPickedPath = lastBlock.Length > 0 ? lastBlock[^1] : _lastPickedPath;
+        }
+
+        Changed?.Invoke(this, EventArgs.Empty);
+    }
+
+    private static IReadOnlyList<string> BlockSourcesAt(WallpaperGroup group, int screenIndex)
+    {
+        if (group.ScreenBlocks.Count == 0)
+        {
+            return Array.Empty<string>();
+        }
+
+        return group.ScreenBlocks[Math.Min(screenIndex, group.ScreenBlocks.Count - 1)];
+    }
+
     private string[] BuildTargetPaths(WallpaperGroup group, int monitorCount)
     {
         var count = Math.Max(1, monitorCount);
         var target = new string[count];
-        var same = _settings.MonitorMode == MultiMonitorMode.SameOnAll || group.Paths.Length == 1;
+        var same = _settings.MonitorMode == MultiMonitorMode.SameOnAll || group.ScreenBlocks.Count == 1;
 
         for (var i = 0; i < count; i++)
         {
-            target[i] = same ? group.Paths[0] : group.Paths[i % group.Paths.Length];
+            var block = group.ScreenBlocks[Math.Min(i, Math.Max(0, group.ScreenBlocks.Count - 1))];
+            if (block.Length == 0)
+            {
+                target[i] = string.Empty;
+            }
+            else
+            {
+                target[i] = same ? group.ScreenBlocks[0][0] : block[0];
+            }
         }
 
         return target;
@@ -592,13 +730,53 @@ public sealed class PlaybackEngine : IDisposable
 
     private bool TryRestoreLastGroup()
     {
+        if (_settings.LastGroupBlocks is { Count: > 0 } blocks)
+        {
+            var screenCount = Math.Max(1, _profiles.Count);
+            if (blocks.Count != screenCount)
+            {
+                return false;
+            }
+
+            var restored = new string[screenCount][];
+            for (var i = 0; i < screenCount; i++)
+            {
+                var expected = _profiles.Count > 0 ? _profiles[i].BlockCells : 1;
+                var block = blocks[i];
+                if (block.Count == 0 || block.Count != expected)
+                {
+                    return false;
+                }
+
+                foreach (var path in block)
+                {
+                    if (!File.Exists(path))
+                    {
+                        return false;
+                    }
+                }
+
+                restored[i] = block.ToArray();
+            }
+
+            _history.Add(new WallpaperGroup(restored, _cursor, _cursor, DateTimeOffset.Now));
+            _displayedPaths = BuildTargetPaths(_history[^1], _monitors.Count);
+            return true;
+        }
+
+        // 旧配置：只有每屏一张时才适用
         var paths = _settings.LastGroupPaths;
-        if (paths.Count == 0)
+        if (paths is not { Count: > 0 })
         {
             return false;
         }
 
         if (paths.Any(p => !File.Exists(p)))
+        {
+            return false;
+        }
+
+        if (_profiles.Any(p => p.BlockCells != 1))
         {
             return false;
         }
@@ -612,7 +790,8 @@ public sealed class PlaybackEngine : IDisposable
             }
         }
 
-        var group = new WallpaperGroup(paths.ToArray(), _cursor, _cursor, DateTimeOffset.Now);
+        var single = paths.Select(p => new[] { p }).ToArray();
+        var group = new WallpaperGroup(single, _cursor, _cursor, DateTimeOffset.Now);
         _history.Add(group);
         _displayedPaths = BuildTargetPaths(group, _monitors.Count);
         return true;
@@ -622,7 +801,7 @@ public sealed class PlaybackEngine : IDisposable
     {
         if (_nextPreviewValid
             && _nextPreview is not null
-            && _nextPreview.Paths.All(File.Exists))
+            && _nextPreview.AllFilesExist())
         {
             RestoreState(_nextPreviewAfterState);
             var group = _nextPreview;
@@ -643,25 +822,125 @@ public sealed class PlaybackEngine : IDisposable
 
     private WallpaperGroup? BuildGroup()
     {
-        var count = _settings.MonitorMode == MultiMonitorMode.SameOnAll
-            ? 1
-            : Math.Max(1, _monitors.Count);
-
         var pool = _library.Files;
         if (pool.Count == 0)
         {
             return null;
         }
 
+        var profiles = _profiles;
+        var screenCount = Math.Max(1, profiles.Count);
+        var same = _settings.MonitorMode == MultiMonitorMode.SameOnAll;
+
+        var counts = new int[screenCount];
+        for (var i = 0; i < screenCount; i++)
+        {
+            counts[i] = Math.Max(1, ProfileAt(profiles, i)?.BlockCells ?? 1);
+        }
+
+        if (same)
+        {
+            var max = counts.Max();
+            for (var i = 0; i < counts.Length; i++)
+            {
+                counts[i] = max;
+            }
+        }
+
+        var totalNeeded = counts.Sum();
         var startCursor = _cursor;
+        var taken = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var blocks = new string[screenCount][];
+
+        if (same)
+        {
+            var shared = PickBlocks(pool, ProfileAt(profiles, 0), counts[0], totalNeeded, taken);
+            for (var i = 0; i < screenCount; i++)
+            {
+                blocks[i] = shared;
+            }
+        }
+        else
+        {
+            for (var i = 0; i < screenCount; i++)
+            {
+                blocks[i] = PickBlocks(pool, ProfileAt(profiles, i), counts[i], totalNeeded, taken);
+            }
+        }
+
+        var anyPicked = blocks.FirstOrDefault(block => block.Length > 0);
+        if (anyPicked is null)
+        {
+            return null;
+        }
+
+        var filled = new List<string[]>(screenCount);
+        for (var i = 0; i < screenCount; i++)
+        {
+            filled.Add(blocks[i].Length > 0 ? blocks[i] : anyPicked);
+        }
+
+        return new WallpaperGroup(filled, startCursor, _cursor, DateTimeOffset.Now);
+    }
+
+    private static EffectiveScreenProfile? ProfileAt(IReadOnlyList<EffectiveScreenProfile> profiles, int index)
+    {
+        if (profiles.Count == 0)
+        {
+            return null;
+        }
+
+        return profiles[Math.Min(index, profiles.Count - 1)];
+    }
+
+    /// <summary>为一块屏幕取 count 张图（尽量不与已选的重复，并按比例匹配过滤）。</summary>
+    private string[] PickBlocks(
+        IReadOnlyList<string> pool,
+        EffectiveScreenProfile? profile,
+        int count,
+        int totalNeeded,
+        HashSet<string> taken)
+    {
+        count = Math.Max(1, count);
+
+        BlockOrientation? want = null;
+        if (profile is { AspectMatch: true })
+        {
+            want = profile.Layout.CellOrientation;
+        }
+
+        if (want is not null && !_aspects.IsReady)
+        {
+            // 方向索引还没建好：先不筛选，等索引就绪后下一组生效
+            want = null;
+        }
+
+        var availableRaw = want is { } orientation
+            ? _aspects.CountMatching(pool, orientation)
+            : pool.Count;
+
+        if (want is not null && availableRaw == 0)
+        {
+            // 池里没有该方向的图片：真正回退为不筛选
+            _aspectHint = "池中没有符合比例匹配的图片，已回退为不筛选";
+            want = null;
+            availableRaw = pool.Count;
+        }
+        else if (want is not null && availableRaw < count)
+        {
+            _aspectHint = "符合比例匹配的图片不足，同屏可能出现重复图片";
+        }
+
+        var available = Math.Max(1, availableRaw);
+        var strict = available >= totalNeeded && available >= count;
         var picked = new List<string>(count);
         var attempts = 0;
-        var maxAttempts = Math.Min(pool.Count * 3, count * 30 + 60);
+        var maxAttempts = Math.Min(pool.Count * 4 + 40, count * 30 + 120);
 
         while (picked.Count < count && attempts < maxAttempts)
         {
             attempts++;
-            var candidate = TakeOne(pool);
+            var candidate = TakeOne(pool, want);
             if (candidate is null)
             {
                 break;
@@ -672,15 +951,23 @@ public sealed class PlaybackEngine : IDisposable
                 continue;
             }
 
-            if (pool.Count >= count
-                && picked.Contains(candidate, StringComparer.OrdinalIgnoreCase))
+            if (strict)
             {
-                continue;
-            }
+                if (picked.Contains(candidate, StringComparer.OrdinalIgnoreCase)
+                    || taken.Contains(candidate))
+                {
+                    continue;
+                }
 
-            if (picked.Count > 0
-                && pool.Count > 1
-                && string.Equals(picked[^1], candidate, StringComparison.OrdinalIgnoreCase))
+                if (picked.Count > 0
+                    && string.Equals(picked[^1], candidate, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+            }
+            else if (picked.Count > 0
+                     && pool.Count > 1
+                     && string.Equals(picked[^1], candidate, StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
@@ -690,22 +977,38 @@ public sealed class PlaybackEngine : IDisposable
 
         if (picked.Count == 0)
         {
-            return null;
-        }
-
-        if (picked.Count < count)
-        {
-            var baseList = picked.ToArray();
-            for (var i = 0; picked.Count < count; i++)
+            // 极端情况（图片都被过滤掉了）：退回不限方向再取一次
+            if (want is not null)
             {
-                picked.Add(baseList[i % baseList.Length]);
+                var fallback = TakeOne(pool, null);
+                if (!string.IsNullOrEmpty(fallback))
+                {
+                    picked.Add(fallback);
+                }
+            }
+
+            if (picked.Count == 0)
+            {
+                return Array.Empty<string>();
             }
         }
 
-        return new WallpaperGroup(picked.ToArray(), startCursor, _cursor, DateTimeOffset.Now);
+        var initial = picked.ToArray();
+        for (var i = 0; picked.Count < count; i++)
+        {
+            picked.Add(initial[i % initial.Length]);
+        }
+
+        foreach (var path in picked)
+        {
+            taken.Add(path);
+        }
+
+        return picked.ToArray();
     }
 
-    private string? TakeOne(IReadOnlyList<string> pool)
+    /// <summary>按播放模式取下一张图；带方向过滤，过滤不到时回退为不筛选。</summary>
+    private string? TakeOne(IReadOnlyList<string> pool, BlockOrientation? want)
     {
         if (pool.Count == 0)
         {
@@ -714,9 +1017,21 @@ public sealed class PlaybackEngine : IDisposable
 
         if (_settings.Mode == PlaybackMode.Sequential)
         {
-            var path = pool[_cursor % pool.Count];
+            var tries = 0;
+            while (tries < pool.Count)
+            {
+                var path = pool[_cursor % pool.Count];
+                _cursor = (_cursor + 1) % pool.Count;
+                tries++;
+                if (want is null || _aspects.Matches(path, want.Value))
+                {
+                    return path;
+                }
+            }
+
+            var fallback = pool[_cursor % pool.Count];
             _cursor = (_cursor + 1) % pool.Count;
-            return path;
+            return fallback;
         }
 
         if (_bag.Count == 0 || _bagPos >= _bag.Count)
@@ -729,9 +1044,21 @@ public sealed class PlaybackEngine : IDisposable
             return null;
         }
 
-        var value = _bag[_bagPos % _bag.Count];
+        var scanned = 0;
+        while (scanned < _bag.Count)
+        {
+            var value = _bag[_bagPos % _bag.Count];
+            _bagPos++;
+            scanned++;
+            if (want is null || _aspects.Matches(value, want.Value))
+            {
+                return value;
+            }
+        }
+
+        var tail = _bag[_bagPos % _bag.Count];
         _bagPos++;
-        return value;
+        return tail;
     }
 
     private void RefillBag(IReadOnlyList<string> pool)

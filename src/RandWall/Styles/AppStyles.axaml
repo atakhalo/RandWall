@@ -326,8 +326,14 @@
       </Style>
     </ControlTheme>
 
-    <ControlTheme x:Key="ChipButton" TargetType="Button">
-      <Setter Property="Background" Value="#0F1814" />
+    <!-- 单屏设置里用的紧凑分段按钮 -->
+    <ControlTheme x:Key="CompactSegmentButton" TargetType="ToggleButton" BasedOn="{StaticResource SegmentButton}">
+      <Setter Property="Padding" Value="10,4" />
+      <Setter Property="FontSize" Value="11.5" />
+      <Setter Property="CornerRadius" Value="7" />
+    </ControlTheme>
+
+    <ControlTheme x:Key="ChipButton" TargetType="Button">      <Setter Property="Background" Value="#0F1814" />
       <Setter Property="Foreground" Value="#84998D" />
       <Setter Property="BorderBrush" Value="#1D2A23" />
       <Setter Property="BorderThickness" Value="1" />

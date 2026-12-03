@@ -55,11 +55,14 @@ public partial class App : Application
         var settings = _settingsService.Load();
         var library = new WallpaperLibrary();
         _wallpaperService = new DesktopWallpaperService();
-        _engine = new PlaybackEngine(_wallpaperService, library, settings);
+        var composer = new CompositeWallpaperService(_settingsService.DataDirectory);
+        var aspects = new ImageAspectService(_settingsService.DataDirectory);
+        _engine = new PlaybackEngine(_wallpaperService, library, settings, composer, aspects);
         var thumbnails = new ThumbnailService();
         var autoStart = new AutoStartService();
 
-        _viewModel = new MainViewModel(_settingsService, settings, _engine, thumbnails, autoStart, new UpdateService());
+        _viewModel = new MainViewModel(
+            _settingsService, settings, _engine, thumbnails, autoStart, new UpdateService(), composer, aspects);
 
         _window = new MainWindow { DataContext = _viewModel };
         _window.Closed += (_, _) => desktop.Shutdown();
@@ -139,7 +142,7 @@ public partial class App : Application
         settingsItem.Click += (_, _) =>
         {
             ShowMainWindow();
-            _viewModel.SelectedSection = 2;
+            _viewModel.SelectedSection = 3;
         };
         menu.Items.Add(settingsItem);
 

@@ -24,6 +24,8 @@ public sealed class MainViewModel : ObservableObject
     private readonly ThumbnailService _thumbnails;
     private readonly AutoStartService _autoStart;
     private readonly UpdateService _updates;
+    private readonly CompositeWallpaperService _composer;
+    private readonly ImageAspectService _aspects;
     private readonly DispatcherTimer _saveTimer;
 
     private int _selectedSection;
@@ -32,8 +34,10 @@ public sealed class MainViewModel : ObservableObject
     private bool _isLoadingThumbnails;
     private bool _autoStartEnabled;
     private bool _suppressSettingsSync;
+    private bool _suppressScreenApply;
     private string _statusMessage = string.Empty;
     private CancellationTokenSource? _thumbnailCts;
+    private string _screenPreviewKey = string.Empty;
 
     private Version? _latestVersion;
     private string _latestReleaseUrl = UpdateService.ReleasesUrl;
@@ -55,7 +59,9 @@ public sealed class MainViewModel : ObservableObject
         PlaybackEngine engine,
         ThumbnailService thumbnails,
         AutoStartService autoStart,
-        UpdateService updates)
+        UpdateService updates,
+        CompositeWallpaperService composer,
+        ImageAspectService aspects)
     {
         _settings = settings;
         _settingsService = settingsService;
@@ -63,6 +69,8 @@ public sealed class MainViewModel : ObservableObject
         _thumbnails = thumbnails;
         _autoStart = autoStart;
         _updates = updates;
+        _composer = composer;
+        _aspects = aspects;
 
         _saveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
         _saveTimer.Tick += (_, _) =>
@@ -82,6 +90,7 @@ public sealed class MainViewModel : ObservableObject
         };
 
         _selectedScale = ScaleOptions.First(o => o.Value == _settings.Scale);
+        ScreenScaleOptions = ScaleOptions.Where(o => o.Value != WallpaperScale.Span).ToList();
 
         IntervalUnits = new[] { UnitMinutes, UnitHours, UnitDays };
         _intervalUnit = _settings.IntervalUnit is { } savedUnit
@@ -102,6 +111,8 @@ public sealed class MainViewModel : ObservableObject
         SelectSectionCommand = new RelayCommand<string>(SelectSection);
         SetModeCommand = new RelayCommand<string>(SetMode);
         SetLayoutCommand = new RelayCommand<string>(SetLayout);
+        SetBlockKindCommand = new RelayCommand<string>(SetBlockKind);
+        RefreshMonitorsCommand = new RelayCommand(() => _ = RefreshScreensAsync());
         SetIntervalCommand = new RelayCommand<string>(SetInterval);
         SelectPreviewTabCommand = new RelayCommand<string>(SelectPreviewTab);
         OpenDataFolderCommand = new RelayCommand(OpenDataFolder);
@@ -128,6 +139,7 @@ public sealed class MainViewModel : ObservableObject
             }
 
             OnPropertyChanged(nameof(IsPlaybackPage));
+            OnPropertyChanged(nameof(IsScreenPage));
             OnPropertyChanged(nameof(IsLibraryPage));
             OnPropertyChanged(nameof(IsSettingsPage));
             _settings.SelectedSection = value;
@@ -135,13 +147,142 @@ public sealed class MainViewModel : ObservableObject
         }
     }
 
+    /// <summary>页面顺序：0 播放、1 屏幕、2 壁纸库、3 设置。</summary>
     public bool IsPlaybackPage => _selectedSection == 0;
 
-    public bool IsLibraryPage => _selectedSection == 1;
+    public bool IsScreenPage => _selectedSection == 1;
 
-    public bool IsSettingsPage => _selectedSection == 2;
+    public bool IsLibraryPage => _selectedSection == 2;
+
+    public bool IsSettingsPage => _selectedSection == 3;
 
     public RelayCommand<string> SelectSectionCommand { get; }
+
+    // ---------------- 屏幕页 ----------------
+
+    /// <summary>屏幕列表或显示器布局变化（屏幕页据此重绘布局概览）。</summary>
+    public event EventHandler? ScreenLayoutChanged;
+
+    public IReadOnlyList<MonitorInfo> Monitors => _engine.Monitors;
+
+    /// <summary>每块显示器的单屏设置条目。</summary>
+    public ObservableCollection<ScreenSettingItemViewModel> ScreenItems { get; } = new();
+
+    public bool HasScreenItems => ScreenItems.Count > 0;
+
+    /// <summary>单屏可选缩放方式（不含「跨屏」，跨屏是全局排列语义）。</summary>
+    public IReadOnlyList<ScaleOption> ScreenScaleOptions { get; }
+
+    public string ScreenPageSummary
+    {
+        get
+        {
+            var count = _engine.Monitors.Count;
+            if (count == 0)
+            {
+                return "未检测到显示器";
+            }
+
+            var mode = _settings.MonitorMode == MultiMonitorMode.PerMonitor ? "每屏不同" : "全部相同";
+            var composite = _engine.UsesComposite ? " · 逐屏合成" : string.Empty;
+            return $"{count} 块屏幕 · {mode}{composite}";
+        }
+    }
+
+    /// <summary>「全部相同」时单屏设置不生效。</summary>
+    public bool CanEditScreenOverrides => IsPerMonitor;
+
+    public string ScreenOverrideNote => IsPerMonitor
+        ? "单块屏幕可以覆盖全局的缩放方式、比例匹配与分块"
+        : "「全部相同」时所有屏幕共用同一组图片，单屏设置暂不生效";
+
+    /// <summary>比例匹配：横屏只用横图、竖屏只用竖图。</summary>
+    public bool AspectMatch
+    {
+        get => _settings.AspectMatch;
+        set
+        {
+            if (value == _settings.AspectMatch)
+            {
+                return;
+            }
+
+            _settings.AspectMatch = value;
+            OnPropertyChanged();
+            NotifyAspectHint();
+            ApplyScreenSettings();
+        }
+    }
+
+    public bool IsBlockNone => _settings.BlockMode == BlockKind.None;
+
+    public bool IsBlockSplit => _settings.BlockMode == BlockKind.Split;
+
+    public bool IsBlockGrid => _settings.BlockMode == BlockKind.Grid;
+
+    public bool ShowBlockCount => _settings.BlockMode != BlockKind.None;
+
+    public IReadOnlyList<int> BlockCountChoices => BlockLayout.CountChoices(_settings.BlockMode);
+
+    public int SelectedBlockCount
+    {
+        get => _settings.BlockCount;
+        set
+        {
+            // ComboBox 在 ItemsSource 重建时会先写入 0，这里忽略这类占位值
+            if (value <= 0)
+            {
+                return;
+            }
+
+            var clamped = BlockLayout.ClampCount(_settings.BlockMode, value);
+            if (clamped == _settings.BlockCount)
+            {
+                return;
+            }
+
+            _settings.BlockCount = clamped;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(BlockSummary));
+            ApplyScreenSettings();
+        }
+    }
+
+    public string BlockSummary
+    {
+        get
+        {
+            if (_settings.BlockMode == BlockKind.None)
+            {
+                return "整块屏幕显示一张壁纸";
+            }
+
+            var screens = _engine.Monitors;
+            return screens.Count == 0
+                ? BlockLayout.Describe(_settings.BlockMode, _settings.BlockCount)
+                : $"每屏 {BlockLayout.Describe(_settings.BlockMode, _settings.BlockCount)}";
+        }
+    }
+
+    public string BlockHint
+    {
+        get
+        {
+            switch (_settings.BlockMode)
+            {
+                case BlockKind.Split:
+                    return "竖屏切成若干横向条带，横屏切成若干纵向条带；缩放方式对每个块生效";
+                case BlockKind.Grid:
+                    return "保持屏幕方向按网格均分（2×2 / 3×3 / 4×4）；缩放方式对每个块生效";
+                default:
+                    return "开启后一块屏幕可以同时显示多张壁纸，按块数均分并逐块应用缩放方式";
+            }
+        }
+    }
+
+    public RelayCommand<string> SetBlockKindCommand { get; }
+
+    public RelayCommand RefreshMonitorsCommand { get; }
 
     // ---------------- 播放状态 ----------------
 
@@ -159,15 +300,7 @@ public sealed class MainViewModel : ObservableObject
         ? "壁纸池为空"
         : $"共 {_engine.PoolCount} 张图片";
 
-    public string MonitorSummary
-    {
-        get
-        {
-            var count = _engine.Monitors.Count;
-            var mode = _settings.MonitorMode == MultiMonitorMode.PerMonitor ? "每屏不同" : "全部相同";
-            return count == 0 ? "未检测到显示器" : $"{count} 块屏幕 · {mode}";
-        }
-    }
+    public string MonitorSummary => ScreenPageSummary;
 
     public string NextSwitchText
     {
@@ -213,6 +346,11 @@ public sealed class MainViewModel : ObservableObject
     public string Hint => _engine.Hint ?? string.Empty;
 
     public bool HasHint => !string.IsNullOrEmpty(_engine.Hint);
+
+    /// <summary>比例匹配的提示（例如池中没有对应方向的图片）。</summary>
+    public string AspectHint => _engine.AspectHint ?? string.Empty;
+
+    public bool HasAspectHint => !string.IsNullOrEmpty(_engine.AspectHint);
 
     public string StatusMessage
     {
@@ -566,16 +704,28 @@ public sealed class MainViewModel : ObservableObject
             _settings.Scale = value.Value;
             OnPropertyChanged();
 
-            if (value.Value == WallpaperScale.Span && _settings.MonitorMode != MultiMonitorMode.SameOnAll)
+            if (value.Value == WallpaperScale.Span)
             {
-                _settings.MonitorMode = MultiMonitorMode.SameOnAll;
-                OnPropertyChanged(nameof(IsPerMonitor));
-                OnPropertyChanged(nameof(IsSameOnAll));
-                OnPropertyChanged(nameof(MonitorSummary));
+                // 跨屏是把所有屏幕当成一张大画布，与分块互斥
+                var hadBlock = _settings.BlockMode != BlockKind.None;
+                if (hadBlock)
+                {
+                    _settings.BlockMode = BlockKind.None;
+                    _settings.BlockCount = 1;
+                    NotifyBlockState();
+                    StatusMessage = "「跨屏」与分块互斥，已关闭分块";
+                }
+
+                if (_settings.MonitorMode != MultiMonitorMode.SameOnAll)
+                {
+                    _settings.MonitorMode = MultiMonitorMode.SameOnAll;
+                    OnPropertyChanged(nameof(IsPerMonitor));
+                    OnPropertyChanged(nameof(IsSameOnAll));
+                    NotifyScreenOverrideState();
+                }
             }
 
-            ScheduleSave();
-            _ = _engine.ReapplyCurrentAsync();
+            ApplyScreenSettings();
         }
     }
 
@@ -606,6 +756,7 @@ public sealed class MainViewModel : ObservableObject
             }
 
             _selectedPreviewTab = clamped;
+            _screenPreviewKey = string.Empty;
             OnPropertyChanged();
             OnPropertyChanged(nameof(IsCurrentTab));
             OnPropertyChanged(nameof(IsPreviousTab));
@@ -810,7 +961,7 @@ public sealed class MainViewModel : ObservableObject
         _suppressSettingsSync = false;
         OnPropertyChanged(nameof(AutoStart));
 
-        SelectedSection = Math.Clamp(_settings.SelectedSection, 0, 2);
+        SelectedSection = Math.Clamp(_settings.SelectedSection, 0, 3);
 
         IsBusy = true;
         BusyText = "正在扫描壁纸…";
@@ -818,9 +969,15 @@ public sealed class MainViewModel : ObservableObject
         {
             await _engine.StartAsync(restoreLastGroup: true).ConfigureAwait(true);
             RefreshAll(syncFolders: true);
+            SyncScreenItems();
+            NotifyScreenSummary();
+            NotifyScreenOverrideState();
+            NotifyBlockState();
+            ScreenLayoutChanged?.Invoke(this, EventArgs.Empty);
             await LoadThumbnailsAsync().ConfigureAwait(true);
             UpdateMonitorCards();
             await UpdateMonitorPreviewsAsync().ConfigureAwait(true);
+            _ = RefreshAspectIndexAsync();
         }
         catch (Exception ex)
         {
@@ -841,7 +998,10 @@ public sealed class MainViewModel : ObservableObject
         var group = _engine.CurrentGroup;
         if (group is not null)
         {
-            _settings.LastGroupPaths = group.Paths.ToList();
+            _settings.LastGroupBlocks = group.ScreenBlocks
+                .Select(block => block.ToList())
+                .ToList();
+            _settings.LastGroupPaths = group.FirstPaths.ToList();
         }
 
         _settings.Cursor = _engine.Cursor;
@@ -946,6 +1106,7 @@ public sealed class MainViewModel : ObservableObject
             _engine.ResetPlaybackState();
             _thumbnails.Clear();
             RefreshAll(syncFolders: true);
+            SyncScreenItems();
             await LoadThumbnailsAsync().ConfigureAwait(true);
 
             if (_engine.CurrentGroup is null && _engine.HasContent && !_engine.IsPaused)
@@ -955,6 +1116,7 @@ public sealed class MainViewModel : ObservableObject
 
             UpdateMonitorCards();
             await UpdateMonitorPreviewsAsync().ConfigureAwait(true);
+            _ = RefreshAspectIndexAsync();
         }
         catch (Exception ex)
         {
@@ -1009,6 +1171,8 @@ public sealed class MainViewModel : ObservableObject
 
         if (_settings.MonitorMode == mode)
         {
+            OnPropertyChanged(nameof(IsPerMonitor));
+            OnPropertyChanged(nameof(IsSameOnAll));
             return;
         }
 
@@ -1023,14 +1187,197 @@ public sealed class MainViewModel : ObservableObject
 
         OnPropertyChanged(nameof(IsPerMonitor));
         OnPropertyChanged(nameof(IsSameOnAll));
-        OnPropertyChanged(nameof(MonitorSummary));
-        ScheduleSave();
-        _engine.OnSettingsChanged();
-        _ = _engine.ReapplyCurrentAsync();
+        NotifyScreenOverrideState();
+        ApplyScreenSettings();
     }
 
-    private void SelectPreviewTab(string? value)
+    // ---------------- 屏幕设置实现 ----------------
+
+    private void SetBlockKind(string? value)
     {
+        var kind = value?.ToLowerInvariant() switch
+        {
+            "split" => BlockKind.Split,
+            "grid" => BlockKind.Grid,
+            _ => BlockKind.None,
+        };
+
+        if (_settings.BlockMode == kind)
+        {
+            // 点到的已经是当前项：重新推送一遍，纠正 ToggleButton 的本地切换
+            NotifyBlockState();
+            return;
+        }
+
+        _settings.BlockMode = kind;
+        _settings.BlockCount = BlockLayout.ClampCount(kind, _settings.BlockCount);
+
+        if (kind != BlockKind.None && _settings.Scale == WallpaperScale.Span)
+        {
+            _settings.Scale = WallpaperScale.Fill;
+            _selectedScale = ScaleOptions.First(o => o.Value == WallpaperScale.Fill);
+            OnPropertyChanged(nameof(SelectedScale));
+            StatusMessage = "「跨屏」与分块互斥，已改为「填充」";
+        }
+
+        NotifyBlockState();
+        ApplyScreenSettings();
+    }
+
+    /// <summary>屏幕相关设置变化：保存、通知界面并让引擎重新解析、重新应用当前壁纸。</summary>
+    private void ApplyScreenSettings()
+    {
+        if (_suppressScreenApply)
+        {
+            return;
+        }
+
+        ScheduleSave();
+        NotifyScreenSummary();
+        NotifyBlockState();
+        _engine.OnScreenSettingsChanged();
+    }
+
+    private void OnScreenItemChanged() => ApplyScreenSettings();
+
+    private void NotifyBlockState()
+    {
+        OnPropertyChanged(nameof(IsBlockNone));
+        OnPropertyChanged(nameof(IsBlockSplit));
+        OnPropertyChanged(nameof(IsBlockGrid));
+        OnPropertyChanged(nameof(ShowBlockCount));
+        OnPropertyChanged(nameof(BlockCountChoices));
+        OnPropertyChanged(nameof(SelectedBlockCount));
+        OnPropertyChanged(nameof(BlockSummary));
+        OnPropertyChanged(nameof(BlockHint));
+    }
+
+    private void NotifyScreenSummary()
+    {
+        OnPropertyChanged(nameof(ScreenPageSummary));
+        OnPropertyChanged(nameof(MonitorSummary));
+        OnPropertyChanged(nameof(BlockSummary));
+    }
+
+    private void NotifyScreenOverrideState()
+    {
+        OnPropertyChanged(nameof(CanEditScreenOverrides));
+        OnPropertyChanged(nameof(ScreenOverrideNote));
+
+        foreach (var item in ScreenItems)
+        {
+            item.CanEdit = CanEditScreenOverrides;
+        }
+    }
+
+    private void NotifyAspectHint()
+    {
+        OnPropertyChanged(nameof(AspectHint));
+        OnPropertyChanged(nameof(HasAspectHint));
+    }
+
+    /// <summary>重新枚举显示器，并重建单屏设置列表。</summary>
+    public async Task RefreshScreensAsync()
+    {
+        if (IsBusy)
+        {
+            return;
+        }
+
+        IsBusy = true;
+        BusyText = "正在刷新显示器…";
+        try
+        {
+            await _engine.RefreshMonitorsAsync().ConfigureAwait(true);
+            SyncScreenItems();
+            await _engine.ReapplyCurrentAsync().ConfigureAwait(true);
+            UpdateMonitorCards();
+            await UpdateMonitorPreviewsAsync().ConfigureAwait(true);
+            NotifyScreenSummary();
+            NotifyScreenOverrideState();
+            ScreenLayoutChanged?.Invoke(this, EventArgs.Empty);
+            StatusMessage = _engine.Monitors.Count == 0
+                ? "没有检测到显示器"
+                : $"已识别 {_engine.Monitors.Count} 块屏幕";
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("刷新显示器失败", ex);
+            StatusMessage = $"刷新显示器失败：{ex.Message}";
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    private void SyncScreenItems()
+    {
+        var monitors = _engine.Monitors;
+        var sameList = ScreenItems.Count == monitors.Count;
+
+        if (sameList)
+        {
+            for (var i = 0; i < monitors.Count; i++)
+            {
+                if (!string.Equals(ScreenItems[i].DeviceId, monitors[i].DeviceId, StringComparison.OrdinalIgnoreCase))
+                {
+                    sameList = false;
+                    break;
+                }
+            }
+        }
+
+        _suppressScreenApply = true;
+        try
+        {
+            if (sameList)
+            {
+                for (var i = 0; i < monitors.Count; i++)
+                {
+                    ScreenItems[i].UpdateMonitor(monitors[i]);
+                }
+            }
+            else
+            {
+                ScreenItems.Clear();
+                foreach (var monitor in monitors)
+                {
+                    var model = ScreenLayoutResolver.EnsureOverride(_settings, monitor);
+                    ScreenItems.Add(new ScreenSettingItemViewModel(
+                        monitor, model, _settings, ScreenScaleOptions, OnScreenItemChanged));
+                }
+            }
+        }
+        finally
+        {
+            _suppressScreenApply = false;
+        }
+
+        OnPropertyChanged(nameof(HasScreenItems));
+        ScheduleSave();
+    }
+
+    /// <summary>后台建立图片方向索引；建好后让引擎按新索引重算「下一组」。</summary>
+    private async Task RefreshAspectIndexAsync()
+    {
+        try
+        {
+            await _aspects.RefreshAsync(_engine.Library.Files).ConfigureAwait(true);
+            if (_aspects.IsReady)
+            {
+                _engine.OnAspectIndexReady();
+                NotifyAspectHint();
+                UpdateMonitorCards();
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"建立图片方向索引失败：{ex.Message}");
+        }
+    }
+
+    private void SelectPreviewTab(string? value)    {
         if (int.TryParse(value, out var index))
         {
             SelectedPreviewTab = index;
@@ -1041,7 +1388,7 @@ public sealed class MainViewModel : ObservableObject
     {
         if (int.TryParse(value, out var index))
         {
-            SelectedSection = Math.Clamp(index, 0, 2);
+            SelectedSection = Math.Clamp(index, 0, 3);
         }
     }
 
@@ -1277,6 +1624,9 @@ public sealed class MainViewModel : ObservableObject
         OnPropertyChanged(nameof(HasHint));
         OnPropertyChanged(nameof(ShowRerollButton));
         OnPropertyChanged(nameof(TrayToolTip));
+        OnPropertyChanged(nameof(ScreenPageSummary));
+        OnPropertyChanged(nameof(AspectHint));
+        OnPropertyChanged(nameof(HasAspectHint));
 
         if (syncFolders)
         {
@@ -1329,20 +1679,23 @@ public sealed class MainViewModel : ObservableObject
     private void UpdateMonitorCards()
     {
         var monitors = _engine.Monitors;
-        var raw = GetPreviewPaths();
-        var paths = ExpandPaths(raw, Math.Max(1, monitors.Count));
+        var blocks = GetPreviewBlocks();
+        var isCurrent = _selectedPreviewTab == 0;
 
         if (monitors.Count == 0)
         {
-            var fallback = paths.Length > 0 ? paths[0] : null;
+            var block = BlockAt(blocks, 0);
+            var source = block.Count > 0 ? block[0] : null;
+            var preview = isCurrent ? PathAt(_engine.DisplayedPaths, 0) : null;
+
             if (MonitorCards.Count != 1 || MonitorCards[0].Title != "桌面")
             {
                 MonitorCards.Clear();
-                MonitorCards.Add(CreateCard("桌面", "默认显示器", fallback));
+                MonitorCards.Add(CreateCard("桌面", "默认显示器", source, preview, block.Count));
             }
             else
             {
-                MonitorCards[0].UpdatePath(fallback);
+                MonitorCards[0].Update(source, preview, block.Count);
             }
 
             NotifyPreviewState();
@@ -1355,22 +1708,35 @@ public sealed class MainViewModel : ObservableObject
             MonitorCards.Clear();
             for (var i = 0; i < monitors.Count; i++)
             {
+                var block = BlockAt(blocks, i);
+                var source = block.Count > 0 ? block[0] : null;
+                var preview = isCurrent ? PathAt(_engine.DisplayedPaths, i) : null;
                 MonitorCards.Add(CreateCard(
                     monitors[i].DisplayName,
-                    monitors[i].ResolutionText,
-                    PathAt(paths, i)));
+                    $"{monitors[i].ResolutionText} · {monitors[i].OrientationText}",
+                    source,
+                    preview,
+                    block.Count));
             }
         }
         else
         {
             for (var i = 0; i < monitors.Count; i++)
             {
-                MonitorCards[i].UpdatePath(PathAt(paths, i));
+                var block = BlockAt(blocks, i);
+                var source = block.Count > 0 ? block[0] : null;
+                var preview = isCurrent ? PathAt(_engine.DisplayedPaths, i) : null;
+                MonitorCards[i].Update(source, preview, block.Count);
             }
         }
 
         NotifyPreviewState();
         _ = UpdateMonitorPreviewsAsync();
+
+        if (!isCurrent && _engine.UsesComposite)
+        {
+            _ = UpdateCompositePreviewsAsync(blocks);
+        }
     }
 
     private void NotifyPreviewState()
@@ -1380,44 +1746,91 @@ public sealed class MainViewModel : ObservableObject
         OnPropertyChanged(nameof(PreviewEmptyText));
     }
 
-    private MonitorCardViewModel CreateCard(string title, string subtitle, string? path)
+    private MonitorCardViewModel CreateCard(
+        string title,
+        string subtitle,
+        string? sourcePath,
+        string? previewPath,
+        int blockCount)
     {
-        var card = new MonitorCardViewModel(title, subtitle, path);
+        var card = new MonitorCardViewModel(title, subtitle, sourcePath);
+        card.Update(sourcePath, previewPath, blockCount);
         card.OpenCommand = new RelayCommand(() => OpenInExplorer(card.Path));
         return card;
     }
 
-    private IReadOnlyList<string> GetPreviewPaths()
+    /// <summary>预览页签对应的壁纸组：每屏一个图片列表（分块时含多张）。</summary>
+    private IReadOnlyList<IReadOnlyList<string>> GetPreviewBlocks()
     {
-        return _selectedPreviewTab switch
+        WallpaperGroup? group = _selectedPreviewTab switch
         {
-            1 => _engine.PreviousGroup?.Paths ?? Array.Empty<string>(),
-            2 => _engine.PeekNextGroup()?.Paths ?? Array.Empty<string>(),
-            _ => _engine.DisplayedPaths,
+            1 => _engine.PreviousGroup,
+            2 => _engine.PeekNextGroup(),
+            _ => _engine.CurrentGroup,
         };
+
+        return group?.ScreenBlocks ?? (IReadOnlyList<IReadOnlyList<string>>)Array.Empty<string[]>();
     }
 
-    private string[] ExpandPaths(IReadOnlyList<string> raw, int count)
+    private static IReadOnlyList<string> BlockAt(IReadOnlyList<IReadOnlyList<string>> blocks, int index)
     {
-        if (raw.Count == 0)
+        if (blocks.Count == 0)
         {
             return Array.Empty<string>();
         }
 
-        var same = _settings.MonitorMode == MultiMonitorMode.SameOnAll || raw.Count == 1;
-        var result = new string[count];
-        for (var i = 0; i < count; i++)
-        {
-            result[i] = same ? raw[0] : raw[i % raw.Count];
-        }
-
-        return result;
+        return blocks[Math.Min(Math.Max(0, index), blocks.Count - 1)];
     }
 
     private static string? PathAt(IReadOnlyList<string> paths, int index)
         => index >= 0 && index < paths.Count ? paths[index] : null;
 
     public bool HasMonitors => MonitorCards.Count > 0;
+
+    /// <summary>「上一组 / 下一组」在分块模式下预览合成后的效果；内容没变时不重复渲染。</summary>
+    private async Task UpdateCompositePreviewsAsync(IReadOnlyList<IReadOnlyList<string>> blocks)
+    {
+        var profiles = _engine.ScreenProfiles;
+        if (profiles.Count == 0 || blocks.Count == 0)
+        {
+            return;
+        }
+
+        var key = string.Join("|", profiles.Select(p => p.Summary))
+                  + "#" + _selectedPreviewTab
+                  + "#" + string.Join(";", blocks.Select(block => string.Join(",", block)));
+
+        if (string.Equals(key, _screenPreviewKey, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _screenPreviewKey = key;
+
+        for (var i = 0; i < profiles.Count && i < MonitorCards.Count; i++)
+        {
+            var block = BlockAt(blocks, i);
+            if (block.Count <= 1)
+            {
+                continue;
+            }
+
+            try
+            {
+                var path = await _composer.RenderPreviewAsync(profiles[i], block, 640).ConfigureAwait(true);
+                if (!string.IsNullOrEmpty(path))
+                {
+                    MonitorCards[i].Update(MonitorCards[i].Path, path, block.Count);
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn($"生成预览合成图失败：{ex.Message}");
+            }
+        }
+
+        await UpdateMonitorPreviewsAsync().ConfigureAwait(true);
+    }
 
     private async Task UpdateMonitorPreviewsAsync()
     {

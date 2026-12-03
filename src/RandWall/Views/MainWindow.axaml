@@ -77,8 +77,17 @@
               </Button>
 
               <Button Theme="{StaticResource NavButton}"
-                      Classes.active="{Binding IsLibraryPage}"
+                      Classes.active="{Binding IsScreenPage}"
                       Command="{Binding SelectSectionCommand}" CommandParameter="1">
+                <StackPanel Orientation="Horizontal" Spacing="11">
+                  <Ellipse Width="5" Height="5" Classes="dot" VerticalAlignment="Center" />
+                  <TextBlock Text="屏幕" VerticalAlignment="Center" />
+                </StackPanel>
+              </Button>
+
+              <Button Theme="{StaticResource NavButton}"
+                      Classes.active="{Binding IsLibraryPage}"
+                      Command="{Binding SelectSectionCommand}" CommandParameter="2">
                 <StackPanel Orientation="Horizontal" Spacing="11">
                   <Ellipse Width="5" Height="5" Classes="dot" VerticalAlignment="Center" />
                   <TextBlock Text="壁纸库" VerticalAlignment="Center" />
@@ -87,7 +96,7 @@
 
               <Button Theme="{StaticResource NavButton}"
                       Classes.active="{Binding IsSettingsPage}"
-                      Command="{Binding SelectSectionCommand}" CommandParameter="2">
+                      Command="{Binding SelectSectionCommand}" CommandParameter="3">
                 <StackPanel Orientation="Horizontal" Spacing="11">
                   <Ellipse Width="5" Height="5" Classes="dot" VerticalAlignment="Center" />
                   <TextBlock Text="设置" VerticalAlignment="Center" />
@@ -115,6 +124,7 @@
         <!-- 内容区 -->
         <Grid Grid.Column="1" Margin="26,20,26,22">
           <views:PlaybackView IsVisible="{Binding IsPlaybackPage}" />
+          <views:ScreenView IsVisible="{Binding IsScreenPage}" />
           <views:LibraryView IsVisible="{Binding IsLibraryPage}" />
           <views:SettingsView IsVisible="{Binding IsSettingsPage}" />
         </Grid>

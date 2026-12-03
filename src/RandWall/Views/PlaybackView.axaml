@@ -84,7 +84,14 @@
                       <Border VerticalAlignment="Bottom" Background="#B8080F0C" Padding="10,7">
                         <Grid ColumnDefinitions="*,Auto">
                           <StackPanel Spacing="1">
-                            <TextBlock Text="{Binding Title}" FontSize="10.5" Foreground="#DCEBE2" />
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                              <TextBlock Text="{Binding Title}" FontSize="10.5" Foreground="#DCEBE2"
+                                         VerticalAlignment="Center" />
+                              <Border IsVisible="{Binding IsBlocked}" Background="#22352B" CornerRadius="3"
+                                      Padding="4,0" VerticalAlignment="Center">
+                                <TextBlock Text="{Binding BlockCountText}" FontSize="8.5" Foreground="#A9BDB1" />
+                              </Border>
+                            </StackPanel>
                             <TextBlock Text="{Binding FileName}" FontSize="9.5" Foreground="#7F9588"
                                        TextTrimming="CharacterEllipsis" MaxWidth="146" />
                           </StackPanel>
@@ -173,7 +180,7 @@
       </Grid>
 
       <!-- 播放设置 -->
-      <Grid ColumnDefinitions="*,*" ColumnSpacing="16">
+      <Grid>
         <Border Classes="card" Padding="18">
           <StackPanel Spacing="14">
             <StackPanel Spacing="2">
@@ -225,41 +232,8 @@
               <Button Theme="{StaticResource ChipButton}" Content="6 小时" Command="{Binding SetIntervalCommand}" CommandParameter="21600" />
               <Button Theme="{StaticResource ChipButton}" Content="1 天" Command="{Binding SetIntervalCommand}" CommandParameter="86400" />
             </StackPanel>
-          </StackPanel>
-        </Border>
 
-        <Border Grid.Column="1" Classes="card" Padding="18">
-          <StackPanel Spacing="14">
-            <StackPanel Spacing="2">
-              <TextBlock Text="多屏显示" Classes="sectionTitle" />
-              <TextBlock Text="{Binding MonitorSummary}" Classes="muted" />
-            </StackPanel>
-
-            <StackPanel Orientation="Horizontal" Spacing="8">
-              <ToggleButton Theme="{StaticResource SegmentButton}" Content="每屏不同"
-                           IsChecked="{Binding IsPerMonitor, Mode=OneWay}"
-                           Command="{Binding SetLayoutCommand}" CommandParameter="per" />
-              <ToggleButton Theme="{StaticResource SegmentButton}" Content="全部相同"
-                           IsChecked="{Binding IsSameOnAll, Mode=OneWay}"
-                           Command="{Binding SetLayoutCommand}" CommandParameter="same" />
-            </StackPanel>
-
-            <Separator />
-
-            <TextBlock Text="缩放方式" Classes="sectionTitle" />
-
-            <ComboBox ItemsSource="{Binding ScaleOptions}" SelectedItem="{Binding SelectedScale}" HorizontalAlignment="Stretch">
-              <ComboBox.ItemTemplate>
-                <DataTemplate x:DataType="vm:ScaleOption">
-                  <StackPanel Orientation="Horizontal" Spacing="8">
-                    <TextBlock Text="{Binding Label}" FontSize="12.5" />
-                    <TextBlock Text="{Binding Hint}" FontSize="10.5" Foreground="#6E8377" VerticalAlignment="Center" />
-                  </StackPanel>
-                </DataTemplate>
-              </ComboBox.ItemTemplate>
-            </ComboBox>
-
-            <TextBlock Text="选择“跨屏”时一张图片会横跨所有显示器，并自动切换为“全部相同”。"
+            <TextBlock Text="多屏显示、缩放方式、比例匹配与分块已移到「屏幕」页。"
                        Classes="muted" TextWrapping="Wrap" />
           </StackPanel>
         </Border>
