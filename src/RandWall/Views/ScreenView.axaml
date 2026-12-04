@@ -13,8 +13,9 @@
           <TextBlock Text="屏幕" Classes="pageTitle" />
           <TextBlock Text="{Binding ScreenPageSummary}" Classes="pageSubtitle" />
         </StackPanel>
-        <Button Grid.Column="1" Theme="{StaticResource SecondaryButton}" Content="刷新显示器"
-                Command="{Binding RefreshMonitorsCommand}" VerticalAlignment="Center" />
+        <Button Grid.Column="1" Theme="{StaticResource PrimaryButton}" Content="刷新壁纸"
+                Command="{Binding RefreshScreenWallpaperCommand}" VerticalAlignment="Center"
+                ToolTip.Tip="按当前设置重新取图并应用到桌面" />
       </Grid>
 
       <!-- 布局概览 -->
@@ -22,7 +23,11 @@
         <StackPanel Spacing="10">
           <Grid ColumnDefinitions="*,Auto">
             <TextBlock Text="屏幕布局" Classes="sectionTitle" VerticalAlignment="Center" />
-            <TextBlock Grid.Column="1" Text="按系统里的实际排列绘制" Classes="muted" VerticalAlignment="Center" />
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+              <TextBlock Text="按系统里的实际排列绘制" Classes="muted" VerticalAlignment="Center" />
+              <Button Theme="{StaticResource ChipButton}" Content="刷新显示器"
+                      Command="{Binding RefreshMonitorsCommand}" VerticalAlignment="Center" />
+            </StackPanel>
           </Grid>
 
           <Canvas Name="LayoutCanvas" Height="150" ClipToBounds="True"
@@ -33,12 +38,35 @@
         </StackPanel>
       </Border>
 
+      <!-- 页签：全局 + 每块显示器 -->
+      <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
+        <ItemsControl ItemsSource="{Binding ScreenTabs}">
+          <ItemsControl.ItemsPanel>
+            <ItemsPanelTemplate>
+              <WrapPanel Orientation="Horizontal" />
+            </ItemsPanelTemplate>
+          </ItemsControl.ItemsPanel>
+          <ItemsControl.ItemTemplate>
+            <DataTemplate x:DataType="vm:ScreenTabViewModel">
+              <ToggleButton Theme="{StaticResource SegmentButton}" Content="{Binding Title}"
+                            IsChecked="{Binding IsSelected, Mode=OneWay}"
+                            Command="{Binding SelectCommand}" Margin="0,0,8,8" />
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
+
+        <TextBlock Grid.Column="2" Text="{Binding PendingScreenNote}"
+                   IsVisible="{Binding HasPendingScreenChanges}"
+                   FontSize="11" Foreground="#C9A46A" TextWrapping="Wrap"
+                   VerticalAlignment="Center" MaxWidth="360" />
+      </Grid>
+
       <!-- 全局设置 -->
-      <Border Classes="card" Padding="18">
+      <Border Classes="card" Padding="18" IsVisible="{Binding IsGlobalSettingsTab}">
         <StackPanel Spacing="14">
           <StackPanel Spacing="2">
             <TextBlock Text="全局设置" Classes="sectionTitle" />
-            <TextBlock Text="所有屏幕的默认值；单屏可以在下方覆盖" Classes="muted" />
+            <TextBlock Text="所有屏幕的默认值；切到「显示器 N」页签可以按屏幕覆盖" Classes="muted" />
           </StackPanel>
 
           <Grid ColumnDefinitions="*,Auto">
@@ -115,82 +143,80 @@
       </Border>
 
       <!-- 单屏设置 -->
-      <Border Classes="card" Padding="18">
-        <StackPanel Spacing="12">
-          <StackPanel Spacing="2">
-            <TextBlock Text="单屏设置" Classes="sectionTitle" />
-            <TextBlock Text="{Binding ScreenOverrideNote}" Classes="muted" TextWrapping="Wrap" />
-          </StackPanel>
+      <!-- 单屏设置：每个页签对应一块显示器，只显示选中的那一个 -->
+      <ItemsControl ItemsSource="{Binding ScreenItems}">
+        <ItemsControl.ItemTemplate>
+          <DataTemplate x:DataType="vm:ScreenSettingItemViewModel">
+            <Border Classes="card" Padding="18" IsVisible="{Binding IsSelected}">
+              <StackPanel Spacing="12">
+                <StackPanel Spacing="2">
+                  <TextBlock Text="单屏设置" Classes="sectionTitle" />
+                  <TextBlock Text="{Binding Subtitle}" Classes="muted" />
+                </StackPanel>
 
-          <ItemsControl ItemsSource="{Binding ScreenItems}" IsVisible="{Binding HasScreenItems}">
-            <ItemsControl.ItemTemplate>
-              <DataTemplate x:DataType="vm:ScreenSettingItemViewModel">
-                <Border Classes="row" Margin="0,0,0,8" Padding="12">
-                  <StackPanel Spacing="11">
-                    <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="11">
-                      <Border Width="34" Height="34" CornerRadius="7" Background="#16241D"
-                              BorderBrush="#26382D" BorderThickness="1" VerticalAlignment="Center">
-                        <Panel>
-                          <Rectangle Width="20" Height="12" RadiusX="2" RadiusY="2" Fill="#5C8A72"
-                                     HorizontalAlignment="Center" VerticalAlignment="Center"
-                                     IsVisible="{Binding !IsPortrait}" />
-                          <Rectangle Width="12" Height="20" RadiusX="2" RadiusY="2" Fill="#5C8A72"
-                                     HorizontalAlignment="Center" VerticalAlignment="Center"
-                                     IsVisible="{Binding IsPortrait}" />
-                        </Panel>
-                      </Border>
+                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="11">
+                  <Border Width="34" Height="34" CornerRadius="7" Background="#16241D"
+                          BorderBrush="#26382D" BorderThickness="1" VerticalAlignment="Center">
+                    <Panel>
+                      <Rectangle Width="20" Height="12" RadiusX="2" RadiusY="2" Fill="#5C8A72"
+                                 HorizontalAlignment="Center" VerticalAlignment="Center"
+                                 IsVisible="{Binding !IsPortrait}" />
+                      <Rectangle Width="12" Height="20" RadiusX="2" RadiusY="2" Fill="#5C8A72"
+                                 HorizontalAlignment="Center" VerticalAlignment="Center"
+                                 IsVisible="{Binding IsPortrait}" />
+                    </Panel>
+                  </Border>
 
-                      <StackPanel Grid.Column="1" Spacing="1" VerticalAlignment="Center">
-                        <TextBlock Text="{Binding Title}" FontSize="12.5" Foreground="#DEEBE3" />
-                        <TextBlock Text="{Binding Subtitle}" FontSize="10.5" Foreground="#63786C" />
-                      </StackPanel>
-
-                      <ToggleSwitch Grid.Column="2" IsChecked="{Binding FollowGlobal}"
-                                    OnContent="跟随全局" OffContent="自定义"
-                                    IsEnabled="{Binding CanEdit}" VerticalAlignment="Center" />
-                    </Grid>
-
-                    <StackPanel Spacing="9" IsVisible="{Binding IsCustom}">
-                      <Grid ColumnDefinitions="96,*">
-                        <TextBlock Text="缩放方式" FontSize="12" Foreground="#A9BDB1" VerticalAlignment="Center" />
-                        <ComboBox Grid.Column="1" ItemsSource="{Binding ScaleOptions}"
-                                  SelectedItem="{Binding SelectedScale}" HorizontalAlignment="Stretch" />
-                      </Grid>
-
-                      <Grid ColumnDefinitions="96,*">
-                        <TextBlock Text="比例匹配" FontSize="12" Foreground="#A9BDB1" VerticalAlignment="Center" />
-                        <ToggleSwitch Grid.Column="1" IsChecked="{Binding AspectMatch}" OnContent="" OffContent=""
-                                      HorizontalAlignment="Left" />
-                      </Grid>
-
-                      <Grid ColumnDefinitions="96,Auto,Auto,*">
-                        <TextBlock Text="分块" FontSize="12" Foreground="#A9BDB1" VerticalAlignment="Center" />
-                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
-                          <ToggleButton Theme="{StaticResource CompactSegmentButton}" Content="关闭"
-                                       IsChecked="{Binding IsBlockNone, Mode=OneWay}"
-                                       Command="{Binding SetBlockKindCommand}" CommandParameter="none" />
-                          <ToggleButton Theme="{StaticResource CompactSegmentButton}" Content="切分"
-                                       IsChecked="{Binding IsBlockSplit, Mode=OneWay}"
-                                       Command="{Binding SetBlockKindCommand}" CommandParameter="split" />
-                          <ToggleButton Theme="{StaticResource CompactSegmentButton}" Content="网格"
-                                       IsChecked="{Binding IsBlockGrid, Mode=OneWay}"
-                                       Command="{Binding SetBlockKindCommand}" CommandParameter="grid" />
-                        </StackPanel>
-                        <ComboBox Grid.Column="2" Width="80" Margin="8,0,0,0"
-                                  ItemsSource="{Binding BlockCountChoices}"
-                                  SelectedItem="{Binding SelectedBlockCount}"
-                                  IsVisible="{Binding ShowBlockCount}" />
-                        <TextBlock Grid.Column="3" Text="{Binding Summary}" Classes="muted"
-                                   VerticalAlignment="Center" Margin="10,0,0,0" />
-                      </Grid>
-                    </StackPanel>
+                  <StackPanel Grid.Column="1" Spacing="1" VerticalAlignment="Center">
+                    <TextBlock Text="{Binding Title}" FontSize="12.5" Foreground="#DEEBE3" />
+                    <TextBlock Text="{Binding Summary}" FontSize="10.5" Foreground="#63786C" />
                   </StackPanel>
-                </Border>
-              </DataTemplate>
-            </ItemsControl.ItemTemplate>
-          </ItemsControl>
-        </StackPanel>
-      </Border>
+
+                  <ToggleSwitch Grid.Column="2" IsChecked="{Binding FollowGlobal}"
+                                OnContent="跟随全局" OffContent="自定义"
+                                IsEnabled="{Binding CanEdit}" VerticalAlignment="Center" />
+                </Grid>
+
+                <TextBlock Text="「全部相同」时所有屏幕共用同一组图片，单屏设置暂不生效。"
+                           IsVisible="{Binding !CanEdit}" Classes="muted" TextWrapping="Wrap" />
+
+                <StackPanel Spacing="10" IsVisible="{Binding IsCustom}">
+                  <Grid ColumnDefinitions="96,*">
+                    <TextBlock Text="缩放方式" FontSize="12" Foreground="#A9BDB1" VerticalAlignment="Center" />
+                    <ComboBox Grid.Column="1" ItemsSource="{Binding ScaleOptions}"
+                              SelectedItem="{Binding SelectedScale}" HorizontalAlignment="Stretch" />
+                  </Grid>
+
+                  <Grid ColumnDefinitions="96,*">
+                    <TextBlock Text="比例匹配" FontSize="12" Foreground="#A9BDB1" VerticalAlignment="Center" />
+                    <ToggleSwitch Grid.Column="1" IsChecked="{Binding AspectMatch}" OnContent="" OffContent=""
+                                  HorizontalAlignment="Left" />
+                  </Grid>
+
+                  <Grid ColumnDefinitions="96,Auto,Auto,*">
+                    <TextBlock Text="分块" FontSize="12" Foreground="#A9BDB1" VerticalAlignment="Center" />
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
+                      <ToggleButton Theme="{StaticResource CompactSegmentButton}" Content="关闭"
+                                   IsChecked="{Binding IsBlockNone, Mode=OneWay}"
+                                   Command="{Binding SetBlockKindCommand}" CommandParameter="none" />
+                      <ToggleButton Theme="{StaticResource CompactSegmentButton}" Content="切分"
+                                   IsChecked="{Binding IsBlockSplit, Mode=OneWay}"
+                                   Command="{Binding SetBlockKindCommand}" CommandParameter="split" />
+                      <ToggleButton Theme="{StaticResource CompactSegmentButton}" Content="网格"
+                                   IsChecked="{Binding IsBlockGrid, Mode=OneWay}"
+                                   Command="{Binding SetBlockKindCommand}" CommandParameter="grid" />
+                    </StackPanel>
+                    <ComboBox Grid.Column="2" Width="80" Margin="8,0,0,0"
+                              ItemsSource="{Binding BlockCountChoices}"
+                              SelectedItem="{Binding SelectedBlockCount}"
+                              IsVisible="{Binding ShowBlockCount}" />
+                  </Grid>
+                </StackPanel>
+              </StackPanel>
+            </Border>
+          </DataTemplate>
+        </ItemsControl.ItemTemplate>
+      </ItemsControl>
 
       <!-- 提示 -->
       <TextBlock Text="{Binding AspectHint}"

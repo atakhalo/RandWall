@@ -34,32 +34,36 @@ public sealed class CompositeWallpaperService
     /// <summary>成品与预览图的存放目录。</summary>
     public string Directory { get; }
 
-    /// <summary>为一块屏幕渲染成品图，返回文件路径；失败返回 null。</summary>
+    /// <summary>按块布局渲染成品图，返回文件路径；失败返回 null。</summary>
     public Task<string?> RenderAsync(
-        EffectiveScreenProfile profile,
+        MonitorInfo monitor,
+        BlockLayout layout,
+        WallpaperScale scale,
         IReadOnlyList<string> sources,
         CancellationToken cancellationToken = default)
     {
-        var width = profile.Monitor.Width;
-        var height = profile.Monitor.Height;
+        var width = monitor.Width;
+        var height = monitor.Height;
         if (width <= 0 || height <= 0 || sources.Count == 0)
         {
             return Task.FromResult<string?>(null);
         }
 
-        var key = BuildKey("c", profile, sources, width, height);
-        return RenderCachedAsync(key, profile, sources, width, height, JpegQuality, cancellationToken);
+        var key = BuildKey("c", layout, scale, sources, width, height);
+        return RenderCachedAsync(key, monitor, layout, scale, sources, width, height, JpegQuality, cancellationToken);
     }
 
     /// <summary>渲染一张缩略预览图（保持屏幕宽高比），返回文件路径；失败返回 null。</summary>
     public Task<string?> RenderPreviewAsync(
-        EffectiveScreenProfile profile,
+        MonitorInfo monitor,
+        BlockLayout layout,
+        WallpaperScale scale,
         IReadOnlyList<string> sources,
         int targetWidth = 640,
         CancellationToken cancellationToken = default)
     {
-        var width = profile.Monitor.Width;
-        var height = profile.Monitor.Height;
+        var width = monitor.Width;
+        var height = monitor.Height;
         if (width <= 0 || height <= 0 || sources.Count == 0)
         {
             return Task.FromResult<string?>(null);
@@ -67,13 +71,15 @@ public sealed class CompositeWallpaperService
 
         var previewWidth = Math.Max(1, Math.Min(targetWidth, width));
         var previewHeight = Math.Max(1, (int)Math.Round(height * (double)previewWidth / width));
-        var key = BuildKey("p", profile, sources, previewWidth, previewHeight);
-        return RenderCachedAsync(key, profile, sources, previewWidth, previewHeight, PreviewJpegQuality, cancellationToken);
+        var key = BuildKey("p", layout, scale, sources, previewWidth, previewHeight);
+        return RenderCachedAsync(key, monitor, layout, scale, sources, previewWidth, previewHeight, PreviewJpegQuality, cancellationToken);
     }
 
     private async Task<string?> RenderCachedAsync(
         string key,
-        EffectiveScreenProfile profile,
+        MonitorInfo monitor,
+        BlockLayout layout,
+        WallpaperScale scale,
         IReadOnlyList<string> sources,
         int width,
         int height,
@@ -89,7 +95,7 @@ public sealed class CompositeWallpaperService
         try
         {
             var ok = await Task.Run(
-                () => RenderCore(profile, sources, path, width, height, quality, cancellationToken),
+                () => RenderCore(monitor, layout, scale, sources, path, width, height, quality, cancellationToken),
                 cancellationToken).ConfigureAwait(false);
 
             if (!ok)
@@ -106,13 +112,15 @@ public sealed class CompositeWallpaperService
         }
         catch (Exception ex)
         {
-            AppLog.Warn($"合成壁纸失败（{profile.Monitor.DisplayName}）：{ex.Message}");
+            AppLog.Warn($"合成壁纸失败（{monitor.DisplayName}）：{ex.Message}");
             return null;
         }
     }
 
     private bool RenderCore(
-        EffectiveScreenProfile profile,
+        MonitorInfo monitor,
+        BlockLayout layout,
+        WallpaperScale scale,
         IReadOnlyList<string> sources,
         string path,
         int width,
@@ -120,7 +128,6 @@ public sealed class CompositeWallpaperService
         int quality,
         CancellationToken cancellationToken)
     {
-        var layout = profile.Layout;
         var cells = layout.Cells;
         if (cells.Count == 0)
         {
@@ -136,6 +143,13 @@ public sealed class CompositeWallpaperService
         var canvas = surface.Canvas;
         canvas.Clear(SKColors.Black);
 
+        // 预览图比屏幕小：块矩形也要按比例缩放，否则只会看到第一块的一部分
+        var sourceWidth = Math.Max(1, monitor.Width);
+        var sourceHeight = Math.Max(1, monitor.Height);
+        var scaleX = width / (double)sourceWidth;
+        var scaleY = height / (double)sourceHeight;
+        var scaled = width != sourceWidth || height != sourceHeight;
+
         for (var i = 0; i < cells.Count; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -146,14 +160,19 @@ public sealed class CompositeWallpaperService
                 continue;
             }
 
-            var cell = cells[i];
+            var cell = scaled ? ScaleRect(cells[i], scaleX, scaleY) : cells[i];
+            if (cell.Width <= 0 || cell.Height <= 0)
+            {
+                continue;
+            }
+
             using var bitmap = DecodeForCell(source, cell.Width, cell.Height);
             if (bitmap is null)
             {
                 continue;
             }
 
-            DrawBlock(canvas, bitmap, cell, profile.Scale);
+            DrawBlock(canvas, bitmap, cell, scale);
         }
 
         using var image = surface.Snapshot();
@@ -182,6 +201,17 @@ public sealed class CompositeWallpaperService
         }
 
         return sources[index < sources.Count ? index : sources.Count - 1];
+    }
+
+    /// <summary>把块矩形按比例缩放到目标画布；用「边界统一取整」保证相邻块不重叠也不留缝。</summary>
+    private static BlockRect ScaleRect(BlockRect cell, double scaleX, double scaleY)
+    {
+        var left = (int)Math.Round(cell.X * scaleX);
+        var top = (int)Math.Round(cell.Y * scaleY);
+        var right = (int)Math.Round((cell.X + cell.Width) * scaleX);
+        var bottom = (int)Math.Round((cell.Y + cell.Height) * scaleY);
+
+        return new BlockRect(left, top, Math.Max(1, right - left), Math.Max(1, bottom - top));
     }
 
     /// <summary>按目标块尺寸解码（尽量不放大原图），并按 EXIF 方向修正。</summary>
@@ -389,16 +419,17 @@ public sealed class CompositeWallpaperService
     /// <summary>按内容生成缓存键：源图路径 + 文件时间戳 + 布局 + 缩放方式 + 目标尺寸。</summary>
     private static string BuildKey(
         string prefix,
-        EffectiveScreenProfile profile,
+        BlockLayout layout,
+        WallpaperScale scale,
         IReadOnlyList<string> sources,
         int width,
         int height)
     {
         var builder = new StringBuilder(256);
         builder.Append(prefix)
-            .Append('|').Append((int)profile.Scale)
-            .Append('|').Append((int)profile.Layout.Kind)
-            .Append('|').Append(profile.Layout.Count)
+            .Append('|').Append((int)scale)
+            .Append('|').Append((int)layout.Kind)
+            .Append('|').Append(layout.Count)
             .Append('|').Append(width).Append('x').Append(height);
 
         foreach (var source in sources)

@@ -217,7 +217,8 @@ public sealed class PlaybackEngine : IDisposable
     /// <summary>启动流程：扫描壁纸、恢复上次状态或立即应用一组。</summary>
     public async Task StartAsync(bool restoreLastGroup)
     {
-        await RefreshLibraryAsync(force: true).ConfigureAwait(true);
+        // 调用方通常在启动时已经扫描过一次（并等比例匹配索引就绪），这里复用缓存
+        await RefreshLibraryAsync(force: false).ConfigureAwait(true);
         _cursor = Math.Clamp(_settings.Cursor, 0, Math.Max(0, _library.Files.Count - 1));
         await RefreshMonitorsAsync().ConfigureAwait(true);
 
@@ -296,33 +297,95 @@ public sealed class PlaybackEngine : IDisposable
 
         try
         {
-            if (_library.Files.Count == 0)
-            {
-                _hint = _settings.Folders.Count == 0
-                    ? "还没有添加壁纸文件夹"
-                    : "壁纸池为空，请检查文件夹";
-                _lastError = null;
-                ScheduleNext();
-                Changed?.Invoke(this, EventArgs.Empty);
-                return;
-            }
-
-            var group = TakeNextGroup();
-            if (group is null)
-            {
-                _hint = "没有找到可用的图片文件";
-                ScheduleNext();
-                Changed?.Invoke(this, EventArgs.Empty);
-                return;
-            }
-
-            await CommitGroupAsync(group).ConfigureAwait(true);
+            await ApplyNextCoreAsync().ConfigureAwait(true);
         }
         catch (Exception ex)
         {
             _lastError = ex.Message;
             AppLog.Error("切换壁纸时发生异常", ex);
             ScheduleNext();
+            Changed?.Invoke(this, EventArgs.Empty);
+        }
+        finally
+        {
+            _switchGate.Release();
+        }
+    }
+
+    private async Task ApplyNextCoreAsync()
+    {
+        if (_library.Files.Count == 0)
+        {
+            _hint = _settings.Folders.Count == 0
+                ? "还没有添加壁纸文件夹"
+                : "壁纸池为空，请检查文件夹";
+            _lastError = null;
+            ScheduleNext();
+            Changed?.Invoke(this, EventArgs.Empty);
+            return;
+        }
+
+        var group = TakeNextGroup();
+        if (group is null)
+        {
+            _hint = "没有找到可用的图片文件";
+            ScheduleNext();
+            Changed?.Invoke(this, EventArgs.Empty);
+            return;
+        }
+
+        await CommitGroupAsync(group).ConfigureAwait(true);
+    }
+
+    /// <summary>
+    /// 按当前屏幕设置增量刷新当前组：保留仍然符合要求的图片（存在的、方向匹配的），
+    /// 只补齐新增的块、替换不合适的那几张。例如「切分 3」改成「切分 4」时，原来的 3 张保留，只补 1 张。
+    /// </summary>
+    public async Task RefreshCurrentAsync()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        if (!await _switchGate.WaitAsync(0).ConfigureAwait(true))
+        {
+            return;
+        }
+
+        try
+        {
+            await RefreshMonitorsAsync().ConfigureAwait(true);
+
+            var current = CurrentGroup;
+            if (current is null || _library.Files.Count == 0)
+            {
+                await ApplyNextCoreAsync().ConfigureAwait(true);
+                return;
+            }
+
+            var rebuilt = RebuildGroup(current);
+            if (rebuilt is null)
+            {
+                await ApplyNextCoreAsync().ConfigureAwait(true);
+                return;
+            }
+
+            // 刷新不计入历史：直接替换当前组，「上一组」仍然是更早的那一组
+            _history[^1] = rebuilt;
+            _settings.Cursor = _cursor;
+            _lastError = null;
+            _hint = null;
+            InvalidateNextPreview();
+
+            GroupApplied?.Invoke(this, rebuilt);
+            await ApplyGroupAsync(rebuilt).ConfigureAwait(true);
+            Changed?.Invoke(this, EventArgs.Empty);
+        }
+        catch (Exception ex)
+        {
+            _lastError = ex.Message;
+            AppLog.Error("刷新当前壁纸失败", ex);
             Changed?.Invoke(this, EventArgs.Empty);
         }
         finally
@@ -491,14 +554,14 @@ public sealed class PlaybackEngine : IDisposable
         Changed?.Invoke(this, EventArgs.Empty);
     }
 
-    /// <summary>屏幕设置（多屏模式 / 缩放 / 比例匹配 / 分块 / 单屏覆盖）改变后重新解析并应用。</summary>
+    /// <summary>屏幕设置（多屏模式 / 缩放 / 比例匹配 / 分块 / 单屏覆盖）改变后重新解析。
+    /// 不自动重新应用：由「刷新壁纸」或下一次自动切换生效，避免用旧的取图结果套新设置。</summary>
     public void OnScreenSettingsChanged()
     {
         ResolveProfiles();
         InvalidateNextPreview();
         _aspectHint = null;
         Changed?.Invoke(this, EventArgs.Empty);
-        _ = ReapplyCurrentAsync();
     }
 
     /// <summary>比例匹配索引建好后调用：让「下一组」预览按新索引重算。</summary>
@@ -600,9 +663,12 @@ public sealed class PlaybackEngine : IDisposable
         for (var i = 0; i < profiles.Count; i++)
         {
             var sources = BlockSourcesAt(group, i);
+            var monitor = profiles[i].Monitor;
+
             var composed = sources.Count == 0
                 ? null
-                : await _composer.RenderAsync(profiles[i], sources).ConfigureAwait(true);
+                : await _composer.RenderAsync(monitor, profiles[i].Layout, profiles[i].Scale, sources)
+                    .ConfigureAwait(true);
 
             if (string.IsNullOrEmpty(composed))
             {
@@ -741,9 +807,8 @@ public sealed class PlaybackEngine : IDisposable
             var restored = new string[screenCount][];
             for (var i = 0; i < screenCount; i++)
             {
-                var expected = _profiles.Count > 0 ? _profiles[i].BlockCells : 1;
                 var block = blocks[i];
-                if (block.Count == 0 || block.Count != expected)
+                if (block.Count == 0)
                 {
                     return false;
                 }
@@ -756,6 +821,8 @@ public sealed class PlaybackEngine : IDisposable
                     }
                 }
 
+                // 允许保存时的块数与当前配置不同：应用时按当前配置渲染，
+                // 少了就补齐重复、多了只用前几张，这样改过设置后重启也能恢复上次的图。
                 restored[i] = block.ToArray();
             }
 
@@ -764,7 +831,7 @@ public sealed class PlaybackEngine : IDisposable
             return true;
         }
 
-        // 旧配置：只有每屏一张时才适用
+        // 旧配置：只有每屏一张的记录，恢复后按当前配置渲染
         var paths = _settings.LastGroupPaths;
         if (paths is not { Count: > 0 })
         {
@@ -772,11 +839,6 @@ public sealed class PlaybackEngine : IDisposable
         }
 
         if (paths.Any(p => !File.Exists(p)))
-        {
-            return false;
-        }
-
-        if (_profiles.Any(p => p.BlockCells != 1))
         {
             return false;
         }
@@ -820,7 +882,12 @@ public sealed class PlaybackEngine : IDisposable
         _nextPreviewAfterState = default;
     }
 
-    private WallpaperGroup? BuildGroup()
+    private WallpaperGroup? BuildGroup() => BuildGroupCore(null);
+
+    private WallpaperGroup? RebuildGroup(WallpaperGroup current) => BuildGroupCore(current);
+
+    /// <summary>生成一组壁纸；<paramref name="keepFrom"/> 不为空时尽量保留旧组里仍符合要求的图片。</summary>
+    private WallpaperGroup? BuildGroupCore(WallpaperGroup? keepFrom)
     {
         var pool = _library.Files;
         if (pool.Count == 0)
@@ -854,7 +921,9 @@ public sealed class PlaybackEngine : IDisposable
 
         if (same)
         {
-            var shared = PickBlocks(pool, ProfileAt(profiles, 0), counts[0], totalNeeded, taken);
+            var profile = ProfileAt(profiles, 0);
+            var keep = keepFrom is null ? null : KeepBlock(OldBlock(keepFrom, 0), profile, counts[0]);
+            var shared = PickBlocks(pool, profile, counts[0], totalNeeded, taken, keep);
             for (var i = 0; i < screenCount; i++)
             {
                 blocks[i] = shared;
@@ -864,7 +933,9 @@ public sealed class PlaybackEngine : IDisposable
         {
             for (var i = 0; i < screenCount; i++)
             {
-                blocks[i] = PickBlocks(pool, ProfileAt(profiles, i), counts[i], totalNeeded, taken);
+                var profile = ProfileAt(profiles, i);
+                var keep = keepFrom is null ? null : KeepBlock(OldBlock(keepFrom, i), profile, counts[i]);
+                blocks[i] = PickBlocks(pool, profile, counts[i], totalNeeded, taken, keep);
             }
         }
 
@@ -883,6 +954,55 @@ public sealed class PlaybackEngine : IDisposable
         return new WallpaperGroup(filled, startCursor, _cursor, DateTimeOffset.Now);
     }
 
+    private static IReadOnlyList<string> OldBlock(WallpaperGroup group, int index)
+        => index < group.ScreenBlocks.Count ? group.ScreenBlocks[index] : Array.Empty<string>();
+
+    /// <summary>从旧的一组里挑出仍然可用的图片：文件存在、方向符合（若开启比例匹配）。</summary>
+    private IReadOnlyList<string> KeepBlock(
+        IReadOnlyList<string> oldBlock,
+        EffectiveScreenProfile? profile,
+        int count)
+    {
+        if (oldBlock.Count == 0)
+        {
+            return Array.Empty<string>();
+        }
+
+        BlockOrientation? want = null;
+        if (profile is { AspectMatch: true } && _aspects.IsReady)
+        {
+            want = profile.Layout.CellOrientation;
+        }
+
+        var keep = new List<string>(Math.Min(count, oldBlock.Count));
+        foreach (var path in oldBlock)
+        {
+            if (keep.Count >= count)
+            {
+                break;
+            }
+
+            if (string.IsNullOrEmpty(path) || !File.Exists(path))
+            {
+                continue;
+            }
+
+            if (want is { } orientation && !_aspects.Matches(path, orientation))
+            {
+                continue;
+            }
+
+            if (keep.Contains(path, StringComparer.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            keep.Add(path);
+        }
+
+        return keep;
+    }
+
     private static EffectiveScreenProfile? ProfileAt(IReadOnlyList<EffectiveScreenProfile> profiles, int index)
     {
         if (profiles.Count == 0)
@@ -899,7 +1019,8 @@ public sealed class PlaybackEngine : IDisposable
         EffectiveScreenProfile? profile,
         int count,
         int totalNeeded,
-        HashSet<string> taken)
+        HashSet<string> taken,
+        IReadOnlyList<string>? keep = null)
     {
         count = Math.Max(1, count);
 
@@ -913,6 +1034,38 @@ public sealed class PlaybackEngine : IDisposable
         {
             // 方向索引还没建好：先不筛选，等索引就绪后下一组生效
             want = null;
+        }
+
+        var picked = new List<string>(count);
+
+        // 先放进旧组里仍然合格的那几张（保持原来的顺序与位置）
+        if (keep is { Count: > 0 })
+        {
+            foreach (var path in keep)
+            {
+                if (picked.Count >= count)
+                {
+                    break;
+                }
+
+                if (string.IsNullOrEmpty(path) || !File.Exists(path))
+                {
+                    continue;
+                }
+
+                if (want is { } keepOrientation && !_aspects.Matches(path, keepOrientation))
+                {
+                    continue;
+                }
+
+                if (picked.Contains(path, StringComparer.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                picked.Add(path);
+                taken.Add(path);
+            }
         }
 
         var availableRaw = want is { } orientation
@@ -933,7 +1086,6 @@ public sealed class PlaybackEngine : IDisposable
 
         var available = Math.Max(1, availableRaw);
         var strict = available >= totalNeeded && available >= count;
-        var picked = new List<string>(count);
         var attempts = 0;
         var maxAttempts = Math.Min(pool.Count * 4 + 40, count * 30 + 120);
 

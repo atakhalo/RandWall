@@ -6,6 +6,37 @@ using RandWall.Models;
 
 namespace RandWall.ViewModels;
 
+/// <summary>屏幕页的页签：全局或某块显示器。</summary>
+public sealed class ScreenTabViewModel : ObservableObject
+{
+    private bool _isSelected;
+
+    public ScreenTabViewModel(string title, int index, Action<int> select)
+    {
+        Title = title;
+        Index = index;
+        SelectCommand = new RelayCommand(() => select(index));
+    }
+
+    public string Title { get; }
+
+    public int Index { get; }
+
+    /// <summary>显示器设备路径，用于重建页签后恢复选中。</summary>
+    public string? DeviceId { get; init; }
+
+    public bool IsSelected
+    {
+        get => _isSelected;
+        set => SetProperty(ref _isSelected, value);
+    }
+
+    /// <summary>强制通知一次选中状态（点了已选中的页签时纠正 ToggleButton 的本地切换）。</summary>
+    public void RefreshSelection() => OnPropertyChanged(nameof(IsSelected));
+
+    public RelayCommand SelectCommand { get; }
+}
+
 /// <summary>屏幕页里一块显示器的设置条目（可跟随全局，也可独立设置）。</summary>
 public sealed class ScreenSettingItemViewModel : ObservableObject
 {
@@ -20,6 +51,7 @@ public sealed class ScreenSettingItemViewModel : ObservableObject
     private bool _followGlobal;
     private bool _aspectMatch;
     private bool _canEdit = true;
+    private bool _isSelected;
 
     public ScreenSettingItemViewModel(
         MonitorInfo monitor,
@@ -57,6 +89,13 @@ public sealed class ScreenSettingItemViewModel : ObservableObject
     {
         get => _canEdit;
         set => SetProperty(ref _canEdit, value);
+    }
+
+    /// <summary>当前是否选中这一屏（由页签决定）。</summary>
+    public bool IsSelected
+    {
+        get => _isSelected;
+        set => SetProperty(ref _isSelected, value);
     }
 
     /// <summary>跟随全局时该屏不做任何覆盖。</summary>

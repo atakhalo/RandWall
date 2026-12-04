@@ -4,6 +4,19 @@
              x:Class="RandWall.Views.PlaybackView"
              x:DataType="vm:MainViewModel">
 
+  <UserControl.Styles>
+    <!-- 预览卡片底部信息条：平时隐藏，鼠标移上去才显示；同时隐藏左下角角标 -->
+    <Style Selector="Border.previewCard Border.previewInfo">
+      <Setter Property="Opacity" Value="0" />
+    </Style>
+    <Style Selector="Border.previewCard:pointerover Border.previewInfo">
+      <Setter Property="Opacity" Value="1" />
+    </Style>
+    <Style Selector="Border.previewCard:pointerover Border.previewBadge">
+      <Setter Property="Opacity" Value="0" />
+    </Style>
+  </UserControl.Styles>
+
   <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
     <StackPanel Spacing="16">
 
@@ -27,7 +40,7 @@
       </Grid>
 
       <!-- 当前壁纸 + 控制 -->
-      <Grid ColumnDefinitions="*,280" ColumnSpacing="16">
+      <Grid ColumnDefinitions="*,260" ColumnSpacing="16">
         <Border Classes="card" Padding="16">
           <StackPanel Spacing="12">
             <Grid ColumnDefinitions="*,Auto">
@@ -75,35 +88,39 @@
               </ItemsControl.ItemsPanel>
               <ItemsControl.ItemTemplate>
                 <DataTemplate x:DataType="vm:MonitorCardViewModel">
-                  <Border Width="222" Height="124" Margin="0,0,12,12" CornerRadius="12" ClipToBounds="True" Background="#0E1813">
+                  <Border Classes="previewCard" Width="{Binding CardWidth}" Height="160" Margin="0,0,12,12"
+                          CornerRadius="12" ClipToBounds="True" Background="#0E1813">
                     <Panel>
                       <Image Source="{Binding Preview}" Stretch="UniformToFill" IsVisible="{Binding HasPreview}" />
                       <TextBlock Text="等待壁纸" FontSize="11" Foreground="#4E6157"
                                  IsVisible="{Binding !HasPreview}"
                                  HorizontalAlignment="Center" VerticalAlignment="Center" />
-                      <Border VerticalAlignment="Bottom" Background="#B8080F0C" Padding="10,7">
-                        <Grid ColumnDefinitions="*,Auto">
-                          <StackPanel Spacing="1">
-                            <StackPanel Orientation="Horizontal" Spacing="6">
-                              <TextBlock Text="{Binding Title}" FontSize="10.5" Foreground="#DCEBE2"
-                                         VerticalAlignment="Center" />
-                              <Border IsVisible="{Binding IsBlocked}" Background="#22352B" CornerRadius="3"
-                                      Padding="4,0" VerticalAlignment="Center">
-                                <TextBlock Text="{Binding BlockCountText}" FontSize="8.5" Foreground="#A9BDB1" />
-                              </Border>
-                            </StackPanel>
-                            <TextBlock Text="{Binding FileName}" FontSize="9.5" Foreground="#7F9588"
-                                       TextTrimming="CharacterEllipsis" MaxWidth="146" />
-                          </StackPanel>
-                          <TextBlock Grid.Column="1" Text="{Binding Subtitle}" FontSize="9.5" Foreground="#6E8377"
-                                     VerticalAlignment="Bottom" />
-                        </Grid>
+
+                      <!-- 常驻角标：显示器名称（+ 分块数），放左下角 -->
+                      <Border Classes="previewBadge" HorizontalAlignment="Left" VerticalAlignment="Bottom"
+                              Margin="7" Background="#B8080F0C" CornerRadius="4" Padding="7,2"
+                              IsVisible="{Binding HasPath}">
+                        <StackPanel Orientation="Horizontal" Spacing="5">
+                          <TextBlock Text="{Binding Title}" FontSize="9.5" Foreground="#DCEBE2" />
+                          <Border IsVisible="{Binding IsBlocked}" Background="#22352B" CornerRadius="3" Padding="3,0">
+                            <TextBlock Text="{Binding BlockCountText}" FontSize="8.5" Foreground="#A9BDB1" />
+                          </Border>
+                        </StackPanel>
+                      </Border>
+
+                      <!-- 悬停时才显示：显示器名称 + 文件名 -->
+                      <Border Classes="previewInfo" VerticalAlignment="Bottom" Background="#E6080F0C" Padding="10,7">
+                        <StackPanel Spacing="1">
+                          <TextBlock Text="{Binding Title}" FontSize="10" Foreground="#DCEBE2" />
+                          <TextBlock Text="{Binding FileName}" FontSize="9.5" Foreground="#7F9588"
+                                     TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
                       </Border>
 
                       <Button Theme="{StaticResource OverlayIconButton}"
                               Command="{Binding OpenCommand}"
-                              AutomationProperties.Name="在资源管理器中打开"
-                              ToolTip.Tip="在资源管理器中打开"
+                              AutomationProperties.Name="打开壁纸"
+                              ToolTip.Tip="在资源管理器中打开（分块时可逐张打开）"
                               HorizontalAlignment="Right" VerticalAlignment="Top" Margin="7"
                               IsVisible="{Binding HasPath}">
                         <Viewbox Width="13" Height="13">
@@ -179,10 +196,11 @@
         </Border>
       </Grid>
 
-      <!-- 播放设置 -->
-      <Grid>
-        <Border Classes="card" Padding="18">
-          <StackPanel Spacing="14">
+      <!-- 播放设置：播放模式与切换间隔横向并排 -->
+      <Border Classes="card" Padding="18">
+        <Grid ColumnDefinitions="*,*" ColumnSpacing="26">
+          <!-- 左：播放模式 -->
+          <StackPanel Spacing="12">
             <StackPanel Spacing="2">
               <TextBlock Text="播放模式" Classes="sectionTitle" />
               <TextBlock Text="按顺序播放，或随机抽取" Classes="muted" />
@@ -196,9 +214,10 @@
                            IsChecked="{Binding IsRandom, Mode=OneWay}"
                            Command="{Binding SetModeCommand}" CommandParameter="random" />
             </StackPanel>
+          </StackPanel>
 
-            <Separator />
-
+          <!-- 右：切换间隔（含整点基准） -->
+          <StackPanel Grid.Column="1" Spacing="12">
             <Grid ColumnDefinitions="*,Auto">
               <TextBlock Text="切换间隔" Classes="sectionTitle" VerticalAlignment="Center" />
               <TextBlock Grid.Column="1" Text="{Binding IntervalText}" Classes="accentText" VerticalAlignment="Center" />
@@ -216,7 +235,7 @@
                         SelectedItem="{Binding SelectedIntervalUnit}" VerticalAlignment="Center" />
             </Grid>
 
-            <Grid ColumnDefinitions="*,Auto" Margin="0,2">
+            <Grid ColumnDefinitions="*,Auto">
               <StackPanel Spacing="2">
                 <TextBlock Text="整点基准" FontSize="13" Foreground="#DEEBE3" />
                 <TextBlock Text="{Binding AlignToClockHint}" Classes="muted" TextWrapping="Wrap" />
@@ -232,12 +251,9 @@
               <Button Theme="{StaticResource ChipButton}" Content="6 小时" Command="{Binding SetIntervalCommand}" CommandParameter="21600" />
               <Button Theme="{StaticResource ChipButton}" Content="1 天" Command="{Binding SetIntervalCommand}" CommandParameter="86400" />
             </StackPanel>
-
-            <TextBlock Text="多屏显示、缩放方式、比例匹配与分块已移到「屏幕」页。"
-                       Classes="muted" TextWrapping="Wrap" />
           </StackPanel>
-        </Border>
-      </Grid>
+        </Grid>
+      </Border>
 
       <!-- 提示行 -->
       <TextBlock Text="{Binding StatusMessage}"
