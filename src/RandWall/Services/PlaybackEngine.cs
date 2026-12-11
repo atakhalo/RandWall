@@ -648,6 +648,7 @@ public sealed class PlaybackEngine : IDisposable
         {
             _lastError = null;
             _lastPickedPath = target.Length > 0 ? target[^1] : _lastPickedPath;
+            await SyncSystemDefaultWallpaperAsync(group, target).ConfigureAwait(true);
         }
 
         Changed?.Invoke(this, EventArgs.Empty);
@@ -700,9 +701,93 @@ public sealed class PlaybackEngine : IDisposable
             _lastError = fallbackUsed ? "部分屏幕合成失败，已回退为单张壁纸" : null;
             var lastBlock = group.ScreenBlocks.Count > 0 ? group.ScreenBlocks[^1] : Array.Empty<string>();
             _lastPickedPath = lastBlock.Length > 0 ? lastBlock[^1] : _lastPickedPath;
+            await SyncSystemDefaultWallpaperAsync(group, targets).ConfigureAwait(true);
         }
 
         Changed?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>
+    /// 把系统「统一壁纸」缓存更新为主显示器当前这一张，供读取该缓存的组件使用
+    /// （典型是 Windows Terminal 的 backgroundImage=desktopWallpaper）。
+    /// 只替换缓存文件、不改桌面壁纸本身，因此逐屏布局不受影响。
+    /// 非 JPEG/PNG 的源图（如库里的 webp）会先渲染成 JPEG，避免终端解码不了。
+    /// </summary>
+    private async Task SyncSystemDefaultWallpaperAsync(WallpaperGroup group, IReadOnlyList<string> targets)
+    {
+        if (targets.Count == 0)
+        {
+            return;
+        }
+
+        var index = PrimaryMonitorIndex();
+        if (index >= targets.Count)
+        {
+            index = 0;
+        }
+
+        var path = targets[index];
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            return;
+        }
+
+        var extension = Path.GetExtension(path).ToLowerInvariant();
+        if (extension is not (".jpg" or ".jpeg" or ".png" or ".bmp"))
+        {
+            path = await RenderDefaultWallpaperJpegAsync(group, index, path).ConfigureAwait(true);
+            if (string.IsNullOrEmpty(path))
+            {
+                return;
+            }
+        }
+
+        var (ok, error) = _wallpaper.SetSystemDefaultWallpaper(path);
+        if (!ok)
+        {
+            AppLog.Warn($"更新系统统一壁纸缓存失败：{error}");
+        }
+    }
+
+    private async Task<string?> RenderDefaultWallpaperJpegAsync(WallpaperGroup group, int index, string fallback)
+    {
+        try
+        {
+            var monitor = _monitors[index];
+            var source = group.ScreenBlocks.Count > index && group.ScreenBlocks[index].Length > 0
+                ? group.ScreenBlocks[index][0]
+                : fallback;
+            var profiles = ScreenLayoutResolver.Resolve(_monitors, _settings);
+            if (index >= profiles.Count)
+            {
+                return null;
+            }
+
+            var profile = profiles[index];
+            var layout = BlockLayout.Create(BlockKind.None, 1, monitor.Width, monitor.Height);
+            var jpeg = await _composer.RenderAsync(monitor, layout, profile.Scale, new[] { source })
+                .ConfigureAwait(true);
+            return string.IsNullOrEmpty(jpeg) ? null : jpeg;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"统一壁纸转码失败：{ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>主显示器（桌面坐标原点）；找不到时回退到第一台。</summary>
+    private int PrimaryMonitorIndex()
+    {
+        for (var i = 0; i < _monitors.Count; i++)
+        {
+            if (_monitors[i].Left == 0 && _monitors[i].Top == 0)
+            {
+                return i;
+            }
+        }
+
+        return 0;
     }
 
     private static IReadOnlyList<string> BlockSourcesAt(WallpaperGroup group, int screenIndex)

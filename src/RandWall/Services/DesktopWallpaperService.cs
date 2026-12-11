@@ -336,6 +336,40 @@ public sealed class DesktopWallpaperService : IDisposable
         }
     }
 
+    /// <summary>
+    /// 把系统「统一壁纸」缓存（%APPDATA%\Microsoft\Windows\Themes\TranscodedWallpaper）
+    /// 替换为指定图片。Windows Terminal 的 backgroundImage=desktopWallpaper 读的是这个
+    /// 缓存（SPI_GETDESKWALLPAPER 返回的固定路径），替换后新开的终端窗口就会显示它。
+    /// 只改缓存文件：不写注册表、不广播、不调用 SystemParametersInfo，
+    /// 因此桌面壁纸（逐屏记录）不受影响。系统下次刷新壁纸时会自行重写该缓存。
+    /// </summary>
+    public (bool Ok, string? Error) SetSystemDefaultWallpaper(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return (false, "路径为空");
+        }
+
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return (false, "壁纸文件不存在");
+            }
+
+            var themes = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "Microsoft", "Windows", "Themes");
+            var target = Path.Combine(themes, "TranscodedWallpaper");
+            File.Copy(path, target, overwrite: true);
+            return (true, null);
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
     private static int ToNativePosition(WallpaperScale scale) => scale switch
     {
         WallpaperScale.Center => 0,
